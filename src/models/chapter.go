@@ -5,7 +5,33 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"gorm.io/datatypes"
 )
+
+// Chapter hook type enum (Plan 03 first-30s audio hook audit).
+const (
+	ChapterHookResultFirst    = "result_first"
+	ChapterHookQuestion       = "question"
+	ChapterHookStory          = "story"
+	ChapterHookContrarian     = "contrarian"
+	ChapterHookInsight        = "insight"
+	ChapterHookTransitionWeak = "transition_weak"
+)
+
+// IsValidChapterHookType reports whether hookType belongs to the closed enum.
+func IsValidChapterHookType(hookType string) bool {
+	switch hookType {
+	case ChapterHookResultFirst,
+		ChapterHookQuestion,
+		ChapterHookStory,
+		ChapterHookContrarian,
+		ChapterHookInsight,
+		ChapterHookTransitionWeak:
+		return true
+	default:
+		return false
+	}
+}
 
 // Chapter source provenance.
 const (
@@ -51,6 +77,14 @@ type Chapter struct {
 	NeedsReviewCodes   pq.StringArray `gorm:"type:text[]" json:"needs_review_codes,omitempty"`
 	DurationBucket     *string        `gorm:"type:varchar(8)" json:"duration_bucket,omitempty"`
 	ChildContentItemID *uuid.UUID     `gorm:"type:uuid;index:idx_chapters_child_content" json:"child_content_item_id,omitempty"`
+
+	// Plan 03 first-30s audio hook audit & comment-timestamp anchors.
+	HookScore          *float64       `gorm:"type:double precision" json:"hook_score,omitempty"`
+	HookType           *string        `gorm:"type:varchar(24)" json:"hook_type,omitempty"`
+	HookPayoffSec      *int           `gorm:"type:integer" json:"hook_payoff_sec,omitempty"`
+	CommentAnchorCount int            `gorm:"type:integer;not null;default:0" json:"comment_anchor_count"`
+	CommentAnchors     datatypes.JSON `gorm:"type:jsonb" json:"comment_anchors,omitempty"`
+	HookAuditVersion   *string        `gorm:"type:varchar(24)" json:"hook_audit_version,omitempty"`
 
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`

@@ -78,11 +78,48 @@ func aiSpendNumber(v any) float64 {
 	return 0
 }
 
+// resolveExternalDataPrice handles Plan 01 external_data zero-charge settlement
+// and raw-envelope cost precedence without altering legacy LLM/STT pricing.
+func resolveExternalDataPrice(in aiSpendEventInput, matched *models.AIPriceBook) (*models.AIPriceBook, float64, bool) {
+	if aiSpendNumber(in.Units["settled_zero"]) >= 1 && !in.Cached {
+		return matched, 0, false
+	}
+	if settled := aiSpendNumber(in.Units["settled_cost_usd"]); settled > 0 {
+		return matched, settled, false
+	}
+	if matched == nil {
+		return nil, 0, true
+	}
+	calls := aiSpendNumber(in.Units["calls"])
+	results := aiSpendNumber(in.Units["results"])
+	unitCount := calls
+	if unitCount <= 0 {
+		unitCount = results
+	}
+	if unitCount <= 0 {
+		unitCount = 1
+	}
+	return matched, unitCount * matched.UnitUSD, matched.Provider == "*"
+}
+
 // Most-specific literal prefix wins, then the latest version at occurrence.
 func resolveAISpendPriceChecked(db *gorm.DB, in aiSpendEventInput) (*models.AIPriceBook, float64, bool, error) {
 	var rows []models.AIPriceBook
 	if err := db.Where("spend_class=? AND (provider=? OR provider='*') AND effective_from<=?", in.SpendClass, in.Provider, in.OccurredAt).Order("CASE WHEN provider='*' THEN 0 ELSE 1 END DESC, CASE WHEN model_pattern='*' THEN 0 ELSE length(model_pattern) END DESC, effective_from DESC, id DESC").Find(&rows).Error; err != nil {
 		return nil, 0, true, err
+	}
+	if in.SpendClass == "external_data" {
+		var matched *models.AIPriceBook
+		for i := range rows {
+			r := rows[i]
+			if r.ModelPattern != "*" && !strings.HasPrefix(in.Model, r.ModelPattern) {
+				continue
+			}
+			matched = &r
+			break
+		}
+		p, c, unpriced := resolveExternalDataPrice(in, matched)
+		return p, c, unpriced, nil
 	}
 	for _, r := range rows {
 		if r.ModelPattern != "*" && !strings.HasPrefix(in.Model, r.ModelPattern) {

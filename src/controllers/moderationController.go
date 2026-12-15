@@ -475,6 +475,7 @@ func AdminResolveModerationReport(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "Failed to update report"})
 		return
 	}
+	RecordDecisionHumanResolution(db, principal.TenantID, models.DecisionTaskCommentModeration, report.TargetID.String(), body.Status, principal.Email, false)
 	c.JSON(http.StatusOK, gin.H{"data": report})
 }
 

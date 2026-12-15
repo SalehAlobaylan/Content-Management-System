@@ -59,6 +59,16 @@ var localMigrationPolicies = map[string]LocalMigrationPolicy{
 	"20261002130000_content_reset_proven_retry.sql":                  {"f31eee65e88385a29700cd79cea87120cfb839d44ee4ef88ddc78659a16f8e20", PreservesExpiredProcessingHistory},
 	"20261002140000_content_reset_news_projections.sql":              {"bffb3a2eb54bb8ea9bd0c3a7c24c325af20e3e5e799ab05f323b54253fb4edd5", PreservesExpiredProcessingHistory},
 	"20261002150000_content_reset_completion.sql":                    {"dac6dd7b57cd597209b11b203ba947e15030f41bf56c7ecd6365d8a372d2b663", PreservesExpiredProcessingHistory},
+	"20261110010000_news_content_delete_reviews.sql":                 {"4db0a42776fd8e21295b0fc21280b5ecf5bd71eee214344867632ad20c7d6734", PreservesExpiredProcessingHistory},
+	"20261110020000_ops_episode_handoffs.sql":                        {"7eace33cf905b8518a94f98d4ccfadf5a829fd9b37e89deea7ab37a41d05a556", PreservesExpiredProcessingHistory},
+	"20261215010000_external_provider_mesh_and_data_economics.sql":   {"57c7b38254faa2f647b6cbbad39d5c16212980cc96b412154e89c20c00c016b4", PreservesExpiredProcessingHistory},
+	"20261215020000_discovery_multi_platform_outlier_backfill.sql":   {"604acc2aa8d4849be0906e3049c0af5aca820d43c3378825a155cda86c15fd1d", PreservesExpiredProcessingHistory},
+	"20261215030000_pods_outlier_prior_and_chapter_hooks.sql":        {"2167feb352a620e08ebdeefca5b58e0bdcf094277d017404786cfba8d0f27ec3", PreservesExpiredProcessingHistory},
+	"20261215040000_system_one_decision_governance.sql":              {"4885a33d249697db94af3150ead6c2657a30c8400d62cccf9f879cf56689e52b", PreservesExpiredProcessingHistory},
+	"20261215050000_social_pulse_and_dynamic_trending.sql":           {"2f9ce082664450da5789ccd2e93671e5e203e657c6e02d452bb6db2f99dab9f5", PreservesExpiredProcessingHistory},
+	"20261215060000_operator_progressive_registry_and_estimates.sql": {"27b299e44779e4c7f0c84a156dec9b873e0dd3d58655c5816ad386cf60a4665f", PreservesExpiredProcessingHistory},
+	"20261215070000_content_sources_allow_reddit.sql":                {"75ac118c2559caf40475503b2d3dfc11ab64e09751867145961d79909186eca2", PreservesExpiredProcessingHistory},
+	"20261215080000_content_items_allow_all_sources.sql":             {"c9e7228ceb082a36c86e6aca9c85965ffda01d7d32b835560190febff557756c", PreservesExpiredProcessingHistory},
 }
 
 func QualifiedLocalSchemaMigration(version, checksum string) bool {

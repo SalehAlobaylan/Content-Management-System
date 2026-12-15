@@ -450,6 +450,7 @@ func InternalListAtomizationCandidates(c *gin.Context) {
 					OR COALESCE(p.atomization_override, 'inherit') = 'enabled'
 				)
 				AND p.status = 'READY'
+				AND COALESCE(p.storage_state, 'hot') NOT IN ('missing', 'recoverable_deleted', 'unrecoverable')
 				AND NOT EXISTS (
 					SELECT 1 FROM transcription_jobs tj
 					WHERE tj.content_item_id = p.public_id
@@ -516,6 +517,7 @@ func InternalListAtomizationCandidates(c *gin.Context) {
 				OR COALESCE(p.atomization_override, 'inherit') = 'enabled'
 			)
 			AND p.status = 'READY'
+			AND COALESCE(p.storage_state, 'hot') NOT IN ('missing', 'recoverable_deleted', 'unrecoverable')
 			AND NOT EXISTS (
 				SELECT 1 FROM transcription_jobs tj
 				WHERE tj.content_item_id = p.public_id
@@ -659,6 +661,12 @@ type atomizationChapterRequest struct {
 	// absent (older Aggregation, manual paths) CMS derives them from the fields.
 	NeedsReviewCode     *string                  `json:"needs_review_code"`
 	NeedsReviewCodes    []string                 `json:"needs_review_codes"`
+	HookScore           *float64                 `json:"hook_score"`
+	HookType            *string                  `json:"hook_type"`
+	HookPayoffSec       *int                     `json:"hook_payoff_sec"`
+	CommentAnchorCount  int                      `json:"comment_anchor_count"`
+	CommentAnchors      []map[string]interface{} `json:"comment_anchors"`
+	HookAuditVersion    *string                  `json:"hook_audit_version"`
 	MediaURL            *string                  `json:"media_url"`
 	ThumbnailURL        *string                  `json:"thumbnail_url"`
 	PlaybackURL         *string                  `json:"playback_url"`
@@ -895,6 +903,21 @@ func chaptersFromAtomizationRequest(tenantID string, transcriptID uuid.UUID, cha
 		}
 		bucket := durationBucketLabel(ch.EndMs - ch.StartMs)
 		end := ch.EndMs
+		var anchorsJSON datatypes.JSON
+		if len(ch.CommentAnchors) > 0 {
+			if raw, err := json.Marshal(ch.CommentAnchors); err == nil {
+				anchorsJSON = raw
+			}
+		}
+		var hookType *string
+		if ch.HookType != nil && models.IsValidChapterHookType(strings.TrimSpace(*ch.HookType)) {
+			ht := strings.TrimSpace(*ch.HookType)
+			hookType = &ht
+		}
+		anchorCount := ch.CommentAnchorCount
+		if anchorCount < len(ch.CommentAnchors) {
+			anchorCount = len(ch.CommentAnchors)
+		}
 		row := models.Chapter{
 			TranscriptID: transcriptID, TenantID: tenantID, Title: title, Summary: ch.Summary,
 			StartMs: ch.StartMs, EndMs: &end, Source: models.ChapterSourceDerived,
@@ -902,7 +925,13 @@ func chaptersFromAtomizationRequest(tenantID string, transcriptID uuid.UUID, cha
 			BoundaryReason: ch.BoundaryReason, StandaloneScore: ch.StandaloneScore,
 			MergedShortProvenance: ch.MergedShortProvenance,
 			ContainsSponsorIntro:  ch.ContainsSponsorIntro, NeedsReviewReason: needsReviewReason,
-			DurationBucket: &bucket,
+			DurationBucket:     &bucket,
+			HookScore:          ch.HookScore,
+			HookType:           hookType,
+			HookPayoffSec:      ch.HookPayoffSec,
+			CommentAnchorCount: anchorCount,
+			CommentAnchors:     anchorsJSON,
+			HookAuditVersion:   ch.HookAuditVersion,
 		}
 		applyStudioReviewCodes(&row, ch.NeedsReviewCode, ch.NeedsReviewCodes, policy.HighConfidenceThreshold)
 		rows = append(rows, row)
@@ -3876,9 +3905,12 @@ func updateAtomizedChapterReview(c *gin.Context, approve bool) {
 		return
 	}
 	action := "rejected"
+	decisionLabel := "reject"
 	if approve {
 		action = "approved"
+		decisionLabel = "publish"
 	}
+	RecordDecisionHumanResolution(db, principal.TenantID, models.DecisionTaskStudioChapterClearance, chapterID.String(), decisionLabel, principal.Email, false)
 	c.JSON(http.StatusOK, utils.ResponseMessage{Code: http.StatusOK, Message: "Chapter " + action, Data: gin.H{"chapter": res.Chapter, "child": res.Child}})
 }
 

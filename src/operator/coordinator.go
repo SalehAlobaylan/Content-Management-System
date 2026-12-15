@@ -3,9 +3,11 @@ package operator
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"content-management-system/src/models"
+	"content-management-system/src/operator/collectors"
 	"github.com/google/uuid"
 )
 
@@ -117,6 +119,30 @@ func (coordinator *InvestigationCoordinator) Process(ctx context.Context, invest
 		_ = coordinator.store.FailClaim(ctx, investigation.ID, access.TenantID, claimToken, "persistence_failed")
 		return InvestigationResult{Investigation: investigation, Packet: packet}, err
 	}
+	disabledCollectors := map[string]bool{}
+	if coordinator.store.db != nil {
+		var disabledControls []models.OperatorCapabilityControl
+		if err := coordinator.store.db.WithContext(ctx).
+			Where("tenant_id=? AND capability_kind=? AND disabled=?", access.TenantID, "adapter", true).
+			Find(&disabledControls).Error; err == nil {
+			for _, ctrl := range disabledControls {
+				disabledCollectors[ctrl.CapabilityKey] = true
+			}
+		}
+	}
+	hydration := HydrateCollectors(HydrationRequest{
+		Question:           input.Message,
+		RouteDomain:        input.VisibleContext.Domain,
+		Snapshot:           access,
+		DisabledCollectors: disabledCollectors,
+	}, DefaultCollectorRegistry())
+	_ = coordinator.store.RecordHydration(ctx, investigation.ID, access.TenantID, claimToken, hydration)
+
+	var adapterProvenance *collectors.AdapterProvenanceReport
+	if coordinator.store.db != nil && slices.Contains(hydration.SelectedKeys, "external_providers.adapter_health") {
+		report := collectors.CollectExternalProviderProvenance(coordinator.store.db, investigation.TenantID, 24, coordinator.store.now())
+		adapterProvenance = &report
+	}
 	if !policy.LLMEnabled || coordinator.reasoner == nil {
 		blocks := DeterministicDegradedBlocksForLocale(packet, input.Locale, localizedDegradedReason(input.Locale, policy.LLMEnabled))
 		if err := coordinator.store.Complete(ctx, investigation.ID, access.TenantID, claimToken, blocks); err != nil {
@@ -128,7 +154,7 @@ func (coordinator *InvestigationCoordinator) Process(ctx context.Context, invest
 	for _, recommendation := range packet.Recommendations {
 		recommendationIDs = append(recommendationIDs, recommendation.ID)
 	}
-	output, reasonErr := coordinator.reasoner.Reason(ctx, ReasonRequest{SpendOverrideID: input.SpendOverrideID, SchemaVersion: ContractVersion, InvestigationID: investigation.PublicID.String(), ThreadID: investigation.PublicID.String(), TaskKind: input.Intent, Language: input.Locale, Tier: input.Tier, AdminMessage: input.Message, Packet: packet, AdvertisedRecommendationIDs: recommendationIDs, AdvertisedActions: []AdvertisedTool{}, DataCategories: []string{"operational_state"}})
+	output, reasonErr := coordinator.reasoner.Reason(ctx, ReasonRequest{SpendOverrideID: input.SpendOverrideID, SchemaVersion: ContractVersion, InvestigationID: investigation.PublicID.String(), ThreadID: investigation.PublicID.String(), TaskKind: input.Intent, Language: input.Locale, Tier: input.Tier, AdminMessage: input.Message, Packet: packet, AdvertisedRecommendationIDs: recommendationIDs, AdvertisedActions: []AdvertisedTool{}, DataCategories: []string{"operational_state"}, SelectedCollectors: hydration.SelectedKeys, AdapterProvenance: adapterProvenance})
 	if reasonErr != nil {
 		blocks := DeterministicDegradedBlocksForLocale(packet, input.Locale, localizedDegradedReason(input.Locale, true))
 		if err := coordinator.store.Complete(ctx, investigation.ID, access.TenantID, claimToken, blocks); err != nil {

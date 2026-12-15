@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"content-management-system/src/feedcontract"
 	"content-management-system/src/models"
 	"fmt"
 	"net/http"
@@ -25,6 +26,7 @@ type storageProofMetrics struct {
 	ParentSourceBytes       int64   `json:"parent_source_bytes"`
 	RecoverableDeletedCount int64   `json:"recoverable_deleted_count"`
 	MissingCount            int64   `json:"missing_count"`
+	MissingTrackedGapBytes  int64   `json:"missing_tracked_gap_bytes,omitempty"`
 	ColdEnabled             bool    `json:"cold_enabled"`
 }
 
@@ -178,6 +180,12 @@ func storeStorageHealth(cacheKey string, response storageHealthResponse) {
 	}
 }
 
+func invalidateStorageHealthCache(tenantID string) {
+	storageHealthCacheMu.Lock()
+	defer storageHealthCacheMu.Unlock()
+	delete(storageHealthCache, tenantID)
+}
+
 func GetStorageRecommendations(c *gin.Context) {
 	principal, ok := requireAdminPrincipal(c)
 	if !ok {
@@ -219,10 +227,16 @@ func writeStorageRecommendations(c *gin.Context, response storageHealthResponse)
 
 func storageDBTrackedBytes(db *gorm.DB, tenantID string) int64 {
 	var total int64
-	db.Model(&models.ContentItem{}).
-		Where("tenant_id = ? AND status != ?", tenantID, models.ContentStatusArchived).
-		Select("COALESCE(SUM(file_size_bytes),0)").
-		Scan(&total)
+	q := db.Model(&models.ContentItem{}).
+		Where("tenant_id = ? AND status != ?", tenantID, models.ContentStatusArchived)
+	if feedcontract.SupportsStorageStateSchema(db) {
+		q = q.Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
+			models.StorageStateMissing,
+			models.StorageStateRecoverableDeleted,
+			models.StorageStateUnrecoverable,
+		})
+	}
+	q.Select("COALESCE(SUM(file_size_bytes),0)").Scan(&total)
 	return total
 }
 
@@ -233,6 +247,15 @@ func storageProofFor(db *gorm.DB, tenantID string, policy models.StoragePolicy, 
 		UtilizationPct: stats.UtilizationPct,
 		DBTrackedBytes: storageDBTrackedBytes(db, tenantID),
 		ColdEnabled:    stats.ColdEnabled,
+	}
+	if stats.AggregationError == "" {
+		liveBytes := stats.UsedBytes
+		if stats.Cold != nil {
+			liveBytes += stats.Cold.UsedBytes
+		}
+		if proof.DBTrackedBytes > liveBytes {
+			proof.MissingTrackedGapBytes = proof.DBTrackedBytes - liveBytes
+		}
 	}
 	candidateQ := buildCandidateQuery(db, filterFromPolicy(policy, tenantID, "", ""))
 	proof.CandidateCount, proof.CandidateBytes = scanStorageCountAndBytes(candidateQ)
@@ -375,11 +398,32 @@ func atomizedParentSourceQuery(db *gorm.DB, tenantID string) *gorm.DB {
 		Session(&gorm.Session{})
 }
 
+func storageMissingTrackedGapSignificant(proof storageProofMetrics) bool {
+	if proof.MissingTrackedGapBytes <= 0 {
+		return false
+	}
+	if proof.DBTrackedBytes > 0 && proof.MissingTrackedGapBytes == proof.DBTrackedBytes {
+		return true
+	}
+	const minGapBytes int64 = 64 * 1024 * 1024
+	threshold := proof.DBTrackedBytes / 10
+	if minGapBytes > threshold {
+		threshold = minGapBytes
+	}
+	return proof.MissingTrackedGapBytes >= threshold
+}
+
 func classifyStorageHealth(policy models.StoragePolicy, proof storageProofMetrics, aggregationError string) string {
 	if aggregationError != "" {
 		return "degraded"
 	}
+	if storageMissingTrackedGapSignificant(proof) {
+		return "degraded"
+	}
 	if proof.QuotaBytes <= 0 {
+		if proof.MissingCount > 0 {
+			return "watch"
+		}
 		return "healthy"
 	}
 	if !proof.ColdEnabled && proof.UtilizationPct >= float64(policy.TargetUtilizationPct) {
@@ -392,6 +436,9 @@ func classifyStorageHealth(policy models.StoragePolicy, proof storageProofMetric
 		return "pressure"
 	}
 	if proof.UtilizationPct >= float64(policy.TargetUtilizationPct)*0.8 {
+		return "watch"
+	}
+	if proof.MissingCount > 0 {
 		return "watch"
 	}
 	return "healthy"
@@ -419,6 +466,9 @@ func storageHealthSummary(state string, proof storageProofMetrics) string {
 	case "healthy":
 		return "Storage is within target and no immediate action is required."
 	case "watch":
+		if proof.MissingCount > 0 {
+			return "Some media items are quarantined as missing in storage and excluded from feeds."
+		}
 		return "Storage is approaching the target; prepare a bounded re-encode or cleanup pass."
 	case "pressure":
 		return "Storage is over target; run bounded storage relief while protecting hot feed units."
@@ -427,6 +477,9 @@ func storageHealthSummary(state string, proof storageProofMetrics) string {
 	case "degraded_no_cold":
 		return "Cold tier is unavailable, so storage relief is limited to re-encode and recoverable deletion guardrails."
 	case "degraded":
+		if storageMissingTrackedGapSignificant(proof) {
+			return "CMS tracks media bytes that are missing from live object storage. Run storage reconcile to inspect and quarantine missing items."
+		}
 		return "Live storage metrics are degraded; use DB-backed recommendations cautiously."
 	default:
 		return fmt.Sprintf("Storage state is %s.", state)
@@ -435,13 +488,32 @@ func storageHealthSummary(state string, proof storageProofMetrics) string {
 
 func storageRecommendationsFor(policy models.StoragePolicy, proof storageProofMetrics, state string) []storageRecommendation {
 	recs := []storageRecommendation{}
-	if state == "healthy" && proof.ParentSourceBytes == 0 {
+	if state == "healthy" && proof.ParentSourceBytes == 0 && proof.MissingCount == 0 && !storageMissingTrackedGapSignificant(proof) {
 		return append(recs, storageRecommendation{
 			Key:      "no_action",
 			Label:    "No immediate storage action",
 			Detail:   "Storage is within target and parent-source pressure is low.",
 			Severity: "info",
 			Action:   "none",
+		})
+	}
+	if storageMissingTrackedGapSignificant(proof) {
+		severity := "warning"
+		if proof.DBTrackedBytes > 0 && proof.MissingTrackedGapBytes == proof.DBTrackedBytes {
+			severity = "critical"
+		}
+		recs = append(recs, storageRecommendation{
+			Key:            "missing_bucket_objects",
+			Label:          "Reconcile missing storage objects",
+			Detail:         "CMS tracks media bytes that are absent from live object storage. Run reconcile to inspect and quarantine missing items.",
+			Severity:       severity,
+			Action:         "run_reconcile",
+			EstimatedBytes: proof.MissingTrackedGapBytes,
+			Metadata: map[string]interface{}{
+				"used_bytes":                proof.UsedBytes,
+				"db_tracked_bytes":          proof.DBTrackedBytes,
+				"missing_tracked_gap_bytes": proof.MissingTrackedGapBytes,
+			},
 		})
 	}
 	if !proof.ColdEnabled && (state == "degraded_no_cold" || proof.ParentSourceBytes > 0) {

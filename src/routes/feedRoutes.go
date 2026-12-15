@@ -24,6 +24,9 @@ func SetupFeedRoutes(group *gin.RouterGroup, db *gorm.DB) {
 	group.GET("/feed/news", auth, controllers.GetNewsFeed)
 	group.GET("/feed/news/months/:month/review", auth, controllers.GetPublicMonthlyReview)
 
+	// Plan 05 — Dynamic Search Trending (pure Postgres snapshot read-through)
+	group.GET("/search/trending", auth, controllers.GetSearchTrending)
+
 	// Syndication output — ad-hoc (per-topic) feeds in 3 formats…
 	group.GET("/feed/rss.xml", controllers.GetRSSFeed)
 	group.GET("/feed/atom.xml", controllers.GetAtomFeed)

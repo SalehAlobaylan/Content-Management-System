@@ -136,6 +136,7 @@ func (e Engine) loadBatchContext(tenantID string, items []models.ContentItem) ba
 		completes:       map[string]int64{},
 		views:           map[string]int64{},
 		recent:          map[string]int64{},
+		upstreamSignals: map[string]models.MediaUpstreamSignal{},
 		engagementPrior: defaultEngagementPrior,
 		completionPrior: defaultCompletionPrior,
 		tuning:          e.Tuning(tenantID),
@@ -226,6 +227,34 @@ func (e Engine) loadBatchContext(tenantID string, items []models.ContentItem) ba
 	if len(costs) >= minCostSampleSize {
 		sort.Float64s(costs)
 		ctx.costMedian = costs[len(costs)/2]
+	}
+
+	// Plan 03: bulk-load upstream outlier signals (items + parents) in one query.
+	if e.DB != nil && len(items) > 0 {
+		seenIDs := make(map[uuid.UUID]struct{}, len(items)*2)
+		signalIDs := make([]uuid.UUID, 0, len(items)*2)
+		for _, it := range items {
+			if it.PublicID != uuid.Nil {
+				if _, ok := seenIDs[it.PublicID]; !ok {
+					seenIDs[it.PublicID] = struct{}{}
+					signalIDs = append(signalIDs, it.PublicID)
+				}
+			}
+			if it.ParentContentItemID != nil && *it.ParentContentItemID != uuid.Nil {
+				if _, ok := seenIDs[*it.ParentContentItemID]; !ok {
+					seenIDs[*it.ParentContentItemID] = struct{}{}
+					signalIDs = append(signalIDs, *it.ParentContentItemID)
+				}
+			}
+		}
+		if len(signalIDs) > 0 {
+			var signals []models.MediaUpstreamSignal
+			if err := e.DB.Where("tenant_id = ? AND content_item_id IN ?", tenantID, signalIDs).Find(&signals).Error; err == nil {
+				for _, s := range signals {
+					ctx.upstreamSignals[s.ContentItemID.String()] = s
+				}
+			}
+		}
 	}
 	return ctx
 }

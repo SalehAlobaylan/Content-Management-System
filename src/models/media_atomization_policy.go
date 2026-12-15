@@ -25,6 +25,7 @@ type MediaAtomizationPolicy struct {
 	PreferredPlaybackRendition  string  `gorm:"type:varchar(16);default:'hls'" json:"preferred_playback_rendition"`
 	FallbackPlaybackRendition   string  `gorm:"type:varchar(16);default:'mp4'" json:"fallback_playback_rendition"`
 	AudioOnlyAllowed            bool    `gorm:"default:true" json:"audio_only_allowed"`
+	PrescreenEnabled            bool    `gorm:"not null;default:false" json:"prescreen_enabled"`
 
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
@@ -53,5 +54,6 @@ func DefaultMediaAtomizationPolicy(tenantID string) MediaAtomizationPolicy {
 		PreferredPlaybackRendition:  "hls",
 		FallbackPlaybackRendition:   "mp4",
 		AudioOnlyAllowed:            true,
+		PrescreenEnabled:            false,
 	}
 }

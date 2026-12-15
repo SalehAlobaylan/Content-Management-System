@@ -1032,6 +1032,8 @@ func InternalCreateContentItem(c *gin.Context) {
 		return
 	}
 
+	maybeUpsertUpstreamSignalFromMetadata(db, item.TenantID, item.PublicID, item.Metadata)
+
 	var stageRequests []models.ContentStageRequest
 	if contentstage.SchemaAvailable(db) {
 		if err := db.Where("tenant_id=? AND content_item_id=? AND processing_generation=?", item.TenantID, item.PublicID, item.ProcessingGeneration).Order("created_at").Find(&stageRequests).Error; err != nil {
@@ -2418,19 +2420,30 @@ func InternalLinkTranscript(c *gin.Context) {
 }
 
 type internalListContentItemResponse struct {
-	ID          string                 `json:"id"`
-	Type        string                 `json:"type"`
-	Source      string                 `json:"source"`
-	Status      string                 `json:"status"`
-	OriginalURL string                 `json:"original_url"`
-	Metadata    map[string]interface{} `json:"metadata"`
+	ID                  string                 `json:"id"`
+	TenantID            string                 `json:"tenant_id,omitempty"`
+	Type                string                 `json:"type"`
+	Source              string                 `json:"source"`
+	Status              string                 `json:"status"`
+	OriginalURL         string                 `json:"original_url"`
+	MediaURL            *string                `json:"media_url,omitempty"`
+	PlaybackURL         *string                `json:"playback_url,omitempty"`
+	FallbackPlaybackURL *string                `json:"fallback_playback_url,omitempty"`
+	ThumbnailURL        *string                `json:"thumbnail_url,omitempty"`
+	StorageTier         *string                `json:"storage_tier,omitempty"`
+	StorageState        string                 `json:"storage_state,omitempty"`
+	FileSizeBytes       int64                  `json:"file_size_bytes"`
+	MediaRenditions     datatypes.JSON         `json:"media_renditions,omitempty"`
+	RetiredPayloadAt    *time.Time             `json:"retired_payload_at,omitempty"`
+	Metadata            map[string]interface{} `json:"metadata"`
 }
 
 // InternalListContentItems handles GET /internal/content-items
-// Supports ?status=FAILED&source=TELEGRAM&ids=a,b&limit=100&page=1
+// Supports ?tenant_id=default&status=FAILED&source=TELEGRAM&ids=a,b&limit=100&page=1
 func InternalListContentItems(c *gin.Context) {
 	db := c.MustGet("db").(*gorm.DB)
 
+	tenantID := strings.TrimSpace(c.Query("tenant_id"))
 	status := strings.ToUpper(strings.TrimSpace(c.Query("status")))
 	source := strings.ToUpper(strings.TrimSpace(c.Query("source")))
 	rawIDs := strings.TrimSpace(c.Query("ids"))
@@ -2446,6 +2459,9 @@ func InternalListContentItems(c *gin.Context) {
 	offset := (page - 1) * limit
 
 	query := db.Model(&models.ContentItem{})
+	if tenantID != "" {
+		query = query.Where("tenant_id = ?", tenantID)
+	}
 	if status != "" {
 		query = query.Where("status = ?", status)
 	}
@@ -2490,12 +2506,22 @@ func InternalListContentItems(c *gin.Context) {
 			originalURL = *item.OriginalURL
 		}
 		data = append(data, internalListContentItemResponse{
-			ID:          item.PublicID.String(),
-			Type:        string(item.Type),
-			Source:      string(item.Source),
-			Status:      string(item.Status),
-			OriginalURL: originalURL,
-			Metadata:    meta,
+			ID:                  item.PublicID.String(),
+			TenantID:            item.TenantID,
+			Type:                string(item.Type),
+			Source:              string(item.Source),
+			Status:              string(item.Status),
+			OriginalURL:         originalURL,
+			MediaURL:            item.MediaURL,
+			PlaybackURL:         item.PlaybackURL,
+			FallbackPlaybackURL: item.FallbackPlaybackURL,
+			ThumbnailURL:        item.ThumbnailURL,
+			StorageTier:         item.StorageTier,
+			StorageState:        item.StorageState,
+			FileSizeBytes:       item.FileSizeBytes,
+			MediaRenditions:     item.MediaRenditions,
+			RetiredPayloadAt:    item.RetiredPayloadAt,
+			Metadata:            meta,
 		})
 	}
 

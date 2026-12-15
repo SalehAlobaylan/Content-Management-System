@@ -21,9 +21,31 @@ type batchContext struct {
 	completionPrior float64 // completes per view across the corpus
 	costMedian      float64 // median storage bytes per useful minute (0 = unknown)
 
+	// Per-item upstream outlier signals keyed by content_items.public_id.
+	upstreamSignals map[string]models.MediaUpstreamSignal
+
 	// Per-tenant tuning (weights + exploration thresholds). A zero-value tuning
 	// (old tests, zero-value ctx) is substituted with DefaultTuning below.
 	tuning Tuning
+}
+
+// OutlierPriorScore computes the shrinkage-bounded cold-start prior P_outlier(v) in [0, 1).
+// Returns 0 (neutral) when signal is missing, sample_size < minSample, or multiplier <= 1.0.
+func OutlierPriorScore(sig *models.MediaUpstreamSignal, k float64, minSample int) float64 {
+	if minSample <= 0 {
+		minSample = defaultOutlierMinSampleSize
+	}
+	if k <= 0 {
+		k = defaultOutlierPriorK
+	}
+	if sig == nil || sig.SampleSize < minSample || sig.OutlierMultiplier == nil || *sig.OutlierMultiplier <= 1.0 {
+		return 0
+	}
+	excess := math.Log1p(math.Max(0, *sig.OutlierMultiplier-1.0))
+	if excess <= 0 {
+		return 0
+	}
+	return excess / (excess + k)
 }
 
 // scoreWithContext computes the full six-signal value model for one item.
@@ -90,8 +112,6 @@ func scoreWithContext(item models.ContentItem, ctx batchContext) ValuedItem {
 	costPenalty := costEfficiencyPenalty(item, ctx.costMedian)
 	value -= costPenalty
 
-	value = clamp01(value)
-
 	confidence := impressions / (impressions + confidenceHalfImpressions)
 	state := ExplorationEstablished
 	// Exploring = never given a chance. Items with substantial LEGACY views had
@@ -102,6 +122,33 @@ func scoreWithContext(item models.ContentItem, ctx batchContext) ValuedItem {
 	if int(item.ImpressionCount) < ctx.tuning.ExploreImpressionTarget && item.ViewCount < ctx.tuning.LegacyExposureViewFloor {
 		state = ExplorationExploring
 	}
+
+	// Plan 03 cold-start upstream outlier prior: strictly exploration-only and
+	// decays to 0 via (1 - confidence) as real Wahb impressions accumulate.
+	// Chapter independence is preserved: once established, Wahb completion &
+	// engagement completely govern ranking.
+	var outlierLift float64
+	var activeSignal *models.MediaUpstreamSignal
+	if state == ExplorationExploring && ctx.tuning.OutlierPriorWeight > 0 && len(ctx.upstreamSignals) > 0 {
+		if s, ok := ctx.upstreamSignals[id]; ok {
+			cp := s
+			activeSignal = &cp
+		} else if item.ParentContentItemID != nil {
+			if s, ok := ctx.upstreamSignals[item.ParentContentItemID.String()]; ok {
+				cp := s
+				activeSignal = &cp
+			}
+		}
+		if activeSignal != nil {
+			prior := OutlierPriorScore(activeSignal, ctx.tuning.OutlierPriorK, ctx.tuning.OutlierMinSampleSize)
+			if prior > 0 {
+				outlierLift = ctx.tuning.OutlierPriorWeight * prior * (1.0 - confidence)
+				value += outlierLift
+			}
+		}
+	}
+
+	value = clamp01(value)
 
 	return ValuedItem{
 		ContentItemID:    item.PublicID,
@@ -115,9 +162,10 @@ func scoreWithContext(item models.ContentItem, ctx batchContext) ValuedItem {
 			Velocity:         velocity,
 			SuitabilityAdj:   suitAdj,
 			CostPenalty:      costPenalty,
+			OutlierPriorLift: outlierLift,
 			ExposureMeasured: exposureMeasured,
 		},
-		Reasons: valueReasons(item, engagement, completion, quality, velocity, suitAdj, costPenalty, exposureMeasured, state, ctx.tuning.ExploreImpressionTarget),
+		Reasons: valueReasons(item, engagement, completion, quality, velocity, suitAdj, costPenalty, outlierLift, activeSignal, exposureMeasured, state, ctx.tuning.ExploreImpressionTarget),
 	}
 }
 
@@ -235,10 +283,13 @@ func costPerUsefulMinute(item models.ContentItem) (float64, bool) {
 
 // valueReasons renders the human-readable proof for a score — every consumer
 // (cockpit, storage candidates, stage-5 ledger) shows these verbatim.
-func valueReasons(item models.ContentItem, engagement, completion, quality, velocity, suitAdj, costPenalty float64, exposureMeasured bool, state string, exploreTarget int) []string {
-	reasons := make([]string, 0, 4)
+func valueReasons(item models.ContentItem, engagement, completion, quality, velocity, suitAdj, costPenalty, outlierLift float64, sig *models.MediaUpstreamSignal, exposureMeasured bool, state string, exploreTarget int) []string {
+	reasons := make([]string, 0, 5)
 	if state == ExplorationExploring {
 		reasons = append(reasons, fmt.Sprintf("Still exploring: %d/%d impressions — value leans on priors until exposure accumulates.", item.ImpressionCount, exploreTarget))
+	}
+	if outlierLift > 0 && sig != nil && sig.OutlierMultiplier != nil {
+		reasons = append(reasons, fmt.Sprintf("Cold-start outlier prior +%.2f (%.1f× channel median, n=%d) — decays as Wahb impressions accumulate.", outlierLift, *sig.OutlierMultiplier, sig.SampleSize))
 	}
 	if exposureMeasured {
 		reasons = append(reasons, fmt.Sprintf("Engagement per impression scores %.2f over %d measured impressions.", engagement, item.ImpressionCount))

@@ -1025,7 +1025,17 @@ func ListOperatorInvestigationEvidence(c *gin.Context) {
 		_ = json.Unmarshal(row.RecordRefs, &refs)
 		items = append(items, gin.H{"id": row.PublicID, "evidence_id": row.EvidenceID, "authority": row.Authority, "domain": row.Domain, "adapter_key": row.AdapterKey, "adapter_version": row.AdapterVersion, "required_permission": row.RequiredPermission, "record_refs": refs, "deep_link": row.DeepLink, "observed_at": row.ObservedAt, "fetched_at": row.FetchedAt, "expires_at": row.ExpiresAt, "availability": row.Availability, "source_version": row.SourceVersion})
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
+	resp := gin.H{"items": items}
+	if len(investigation.SelectedCollectors) > 0 {
+		var selectedCollectors []string
+		if err := json.Unmarshal(investigation.SelectedCollectors, &selectedCollectors); err == nil && len(selectedCollectors) > 0 {
+			resp["selected_collectors"] = selectedCollectors
+		}
+	}
+	if investigation.PacketTokenEstimate != nil {
+		resp["packet_token_estimate"] = *investigation.PacketTokenEstimate
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 type operatorTaskItem struct {
@@ -1172,7 +1182,8 @@ func CreateOperatorPlan(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"message": "Operator plan signing is unavailable"})
 		return
 	}
-	stored, err := operatorpkg.NewPlanStore(db, signingKey).CreatePlan(c.Request.Context(), canonical, time.Now().UTC().Add(15*time.Minute))
+	costEstimate := operatorpkg.EstimatePlanCost(db, tenantID, body.ToolKey, body.TargetIDs, time.Now().UTC())
+	stored, err := operatorpkg.NewPlanStore(db, signingKey).CreatePlanWithEstimate(c.Request.Context(), canonical, &costEstimate, time.Now().UTC().Add(15*time.Minute))
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"message": "Operator plan could not be persisted"})
 		return
@@ -1252,6 +1263,10 @@ func ApproveOperatorPlan(c *gin.Context) {
 	}
 	approved, err := store.ApprovePlan(c.Request.Context(), stored.ID, access, principal.UserID, operatorConfirmationProof(publicID.String(), stored.Digest, body.Confirmation))
 	if err != nil {
+		if errors.Is(err, operatorpkg.ErrEstimateStale) {
+			c.JSON(http.StatusConflict, gin.H{"code": "ESTIMATE_STALE", "message": "Pre-flight cost estimate changed; refresh preview before approving"})
+			return
+		}
 		if isOperatorPlanQueueSchemaError(err) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"message": "Operator execution queue schema is not ready", "code": "operator_plan_queue_schema"})
 			return
@@ -1384,6 +1399,18 @@ func operatorConfirmationProof(publicID string, digest string, confirmation stri
 
 func operatorPlanResponse(db *gorm.DB, plan models.OperatorActionPlan, canonical operatorpkg.CanonicalPlan) gin.H {
 	response := gin.H{"id": plan.PublicID, "state": plan.State, "tool_key": plan.ToolKey, "risk_tier": plan.RiskTier, "expires_at": plan.ExpiresAt, "digest": plan.Digest, "canonical_plan": canonical}
+	if len(plan.CostEstimate) > 0 {
+		var est operatorpkg.OperatorCostEstimate
+		if err := json.Unmarshal(plan.CostEstimate, &est); err == nil {
+			response["cost_estimate"] = est
+		}
+	}
+	if strings.TrimSpace(plan.EstimationBasis) != "" {
+		response["estimation_basis"] = strings.TrimSpace(plan.EstimationBasis)
+	}
+	if strings.TrimSpace(plan.EstimateDigest) != "" {
+		response["estimate_digest"] = strings.TrimSpace(plan.EstimateDigest)
+	}
 	if plan.RiskTier == string(operatorpkg.RiskHigh) && len(plan.Digest) >= 8 {
 		response["confirmation_phrases"] = []string{"APPROVE " + strings.ToUpper(plan.Digest[:8]), "أوافق " + strings.ToUpper(plan.Digest[:8])}
 	} else {

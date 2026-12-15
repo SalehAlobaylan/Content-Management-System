@@ -458,6 +458,33 @@ func compositeScore(cfg models.DiscoveryConfig, citation, cocitation, authority,
 		cfg.WeightRelevance*relN + cfg.WeightHealth*health + cfg.WeightNovelty*novelty
 }
 
+func outlierScoreFromHealth(raw datatypes.JSON) float64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	var h struct {
+		OutlierHitRate    *float64 `json:"outlier_hit_rate"`
+		BreakoutRatio     *float64 `json:"breakout_ratio"`
+		OutlierSampleSize *int     `json:"outlier_sample_size"`
+	}
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return 0
+	}
+	if h.OutlierSampleSize == nil || *h.OutlierSampleSize < 5 || h.OutlierHitRate == nil {
+		return 0
+	}
+	hit := math.Max(0, math.Min(1, *h.OutlierHitRate))
+	br := 0.0
+	if h.BreakoutRatio != nil && *h.BreakoutRatio > 0 {
+		br = normLog(*h.BreakoutRatio, 3)
+	}
+	return 0.65*hit + 0.35*br
+}
+
+func compositeScoreWithOutlier(cfg models.DiscoveryConfig, citation, cocitation, authority, relevance, health, novelty, outlier float64) float64 {
+	return compositeScore(cfg, citation, cocitation, authority, relevance, health, novelty) + cfg.WeightOutlier*outlier
+}
+
 func subscribersFromHealth(raw datatypes.JSON) int {
 	if len(raw) == 0 {
 		return 0
@@ -818,7 +845,8 @@ func promoteForProfile(db *gorm.DB, tenantID string, profile *models.DiscoveryPr
 			continue
 		}
 		health := healthScore(cand.FeedHealth)
-		composite := compositeScore(cfg, float64(cand.CitationCount), float64(cand.CocitationCount), cand.AuthorityScore, relevance, health, novelty)
+		outlier := outlierScoreFromHealth(cand.FeedHealth)
+		composite := compositeScoreWithOutlier(cfg, float64(cand.CitationCount), float64(cand.CocitationCount), cand.AuthorityScore, relevance, health, novelty, outlier)
 		if composite < cfg.PromotionThreshold {
 			continue
 		}
@@ -840,6 +868,9 @@ func promoteForProfile(db *gorm.DB, tenantID string, profile *models.DiscoveryPr
 		case models.CandidateKindPodcast:
 			sugType = models.SourceTypePodcast
 			via = "podcast-graph"
+		case "reddit":
+			sugType = models.SourceTypeReddit
+			via = "reddit-graph"
 		}
 		if len(cand.DiscoveredVia) > 0 {
 			via = cand.DiscoveredVia[0]

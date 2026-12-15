@@ -59,7 +59,7 @@ const (
 // across a 1000-row pool that's megabytes of wire transfer for nothing.
 const storyFeedColumns = "id, public_id, tenant_id, type, format, source, status, " +
 	"title, LEFT(body_text, 600) AS body_text, excerpt, author, source_name, " +
-	"thumbnail_url, duration_sec, topic_tags, story_id, transcript_id, source_feed_url, " +
+	"thumbnail_url, duration_sec, topic_tags, story_id, transcript_id, source_feed_url, content_source_id, " +
 	"like_count, comment_count, share_count, view_count, news_retention_state, news_feed_role, " +
 	"news_representative_ordinal, published_at, created_at"
 
@@ -127,8 +127,9 @@ type StorySummary struct {
 	Bullets []string `json:"bullets,omitempty"`
 	// Category is the story's news-taxonomy slug (politics/economy/...), shown as
 	// the topic chip. Present on featured + related; empty/general → no chip.
-	Category       string `json:"category,omitempty"`
-	Title          string `json:"title,omitempty"`
+	Category       string   `json:"category,omitempty"`
+	TopicTags      []string `json:"topic_tags,omitempty"`
+	Title          string   `json:"title,omitempty"`
 	Excerpt        string `json:"excerpt,omitempty"`
 	ThumbnailURL   string `json:"thumbnail_url,omitempty"`
 	SourceName     string `json:"source_name,omitempty"`
@@ -608,13 +609,32 @@ func assembleStoryNewsFeed(
 	return slides, nextCursor, nil
 }
 
-// topMember returns the highest-engagement item from a story's members.
+// editorialLeadPriority protects News hero headlines/images: verified
+// journalistic ARTICLE members always outrank COMMENT members when selecting
+// the story lead, while still allowing COMMENT to lead when no ARTICLE exists.
+func editorialLeadPriority(item models.ContentItem) int {
+	format := strings.ToUpper(strings.TrimSpace(derefStr(item.Format)))
+	switch format {
+	case "", string(models.ContentFormatArticle):
+		return 0
+	case string(models.ContentFormatComment):
+		return 2
+	default:
+		return 1
+	}
+}
+
+// topMember returns the highest-priority editorial member from a story's
+// members, breaking ties by engagement score.
 func topMember(members []models.ContentItem) models.ContentItem {
 	best := members[0]
+	bestPriority := editorialLeadPriority(best)
 	bestScore := engagementScore(best)
 	for _, m := range members[1:] {
-		if s := engagementScore(m); s > bestScore {
-			best, bestScore = m, s
+		p := editorialLeadPriority(m)
+		s := engagementScore(m)
+		if p < bestPriority || (p == bestPriority && s > bestScore) {
+			best, bestPriority, bestScore = m, p, s
 		}
 	}
 	return best
@@ -783,6 +803,7 @@ func buildStoryFeatured(topic models.Story, ag *storyAgg, members []models.Conte
 		Summary:        derefStr(topic.Summary),
 		Bullets:        parseStoryBullets(topic.Bullets),
 		Category:       derefStr(topic.Category),
+		TopicTags:      []string(top.TopicTags),
 		Title:          derefStr(top.Title),
 		Excerpt:        derefStr(top.Excerpt),
 		ThumbnailURL:   storyImage,
@@ -848,15 +869,18 @@ func loadSourceImagesByFeedURL(db *gorm.DB, tenantID string, items []models.Cont
 	}
 
 	var sources []models.ContentSource
-	db.Select("name, feed_url, image_url").
+	db.Select("public_id, name, feed_url, image_url").
 		Where("tenant_id = ? AND image_url IS NOT NULL AND image_url != ''", tenantID).
 		Find(&sources)
 
-	out := make(map[string]string, len(sources))
+	out := make(map[string]string, len(sources)*2)
 	for _, source := range sources {
 		value := strings.TrimSpace(derefStr(source.ImageURL))
 		if value == "" {
 			continue
+		}
+		if source.PublicID != uuid.Nil {
+			out["id:"+strings.ToLower(source.PublicID.String())] = value
 		}
 		for _, key := range sourceLookupKeys(derefStr(source.FeedURL), source.Name) {
 			if key != "" {
@@ -868,7 +892,7 @@ func loadSourceImagesByFeedURL(db *gorm.DB, tenantID string, items []models.Cont
 }
 
 func sourceLookupKeys(rawURL string, sourceName string) []string {
-	keys := make([]string, 0, 4)
+	keys := make([]string, 0, 6)
 	add := func(value string) {
 		value = strings.ToLower(strings.TrimSpace(value))
 		if value == "" {
@@ -884,6 +908,12 @@ func sourceLookupKeys(rawURL string, sourceName string) []string {
 
 	add(rawURL)
 	add(sourceName)
+	if sub := extractRedditSubredditKey(rawURL); sub != "" {
+		add(sub)
+	}
+	if sub := extractRedditSubredditKey(sourceName); sub != "" {
+		add(sub)
+	}
 	if host := hostKey(rawURL); host != "" {
 		add(host)
 	}
@@ -891,6 +921,33 @@ func sourceLookupKeys(rawURL string, sourceName string) []string {
 		add(host)
 	}
 	return keys
+}
+
+func extractRedditSubredditKey(value string) string {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return ""
+	}
+	lower := strings.ToLower(v)
+	if idx := strings.Index(lower, "/r/"); idx >= 0 {
+		rest := lower[idx+3:]
+		if end := strings.IndexAny(rest, "/?# \t("); end >= 0 {
+			rest = rest[:end]
+		}
+		if rest != "" {
+			return "r/" + rest
+		}
+	}
+	if strings.HasPrefix(lower, "r/") {
+		rest := lower[2:]
+		if end := strings.IndexAny(rest, "/?# \t("); end >= 0 {
+			rest = rest[:end]
+		}
+		if rest != "" {
+			return "r/" + rest
+		}
+	}
+	return ""
 }
 
 func hostKey(value string) string {
@@ -909,6 +966,11 @@ func hostKey(value string) string {
 }
 
 func sourceImageForItem(it models.ContentItem, sourceImageByFeedURL map[string]string) string {
+	if it.ContentSourceID != nil && *it.ContentSourceID != uuid.Nil {
+		if value := sourceImageByFeedURL["id:"+strings.ToLower(it.ContentSourceID.String())]; value != "" {
+			return value
+		}
+	}
 	for _, key := range sourceLookupKeys(derefStr(it.SourceFeedURL), derefStr(it.SourceName)) {
 		if value := sourceImageByFeedURL[key]; value != "" {
 			return value
@@ -1091,8 +1153,33 @@ func leadSummariesByStory(
 		Where("tenant_id = ? AND story_id IN ? AND status = ? AND "+newsRetentionFeedPredicate, tenantID, storyIDs, models.ContentStatusReady)
 	leadsQuery = applyActiveGenerationMembership(db, leadsQuery, tenantID, "news", "story", "content_items.story_id")
 	leadsQuery = applyActiveGenerationMembership(db, leadsQuery, tenantID, "news", "news_item", "content_items.public_id")
-	leadsQuery.Order("story_id, CASE WHEN COALESCE(news_retention_state, 'full') <> 'full' AND news_feed_role = 'lead' THEN 0 ELSE 1 END, like_count*3 + share_count*5 + comment_count*2 DESC").Find(&leads)
+	leadsQuery.Order("story_id, CASE WHEN COALESCE(news_retention_state, 'full') <> 'full' AND news_feed_role = 'lead' THEN 0 ELSE 1 END, CASE WHEN UPPER(COALESCE(format, 'ARTICLE')) = 'ARTICLE' THEN 0 WHEN UPPER(COALESCE(format, '')) = 'COMMENT' THEN 2 ELSE 1 END, like_count*3 + share_count*5 + comment_count*2 DESC").Find(&leads)
 	sourceImageByFeedURL := loadSourceImagesByFeedURL(db, tenantID, leads)
+	missingThumbStoryIDs := make([]uuid.UUID, 0)
+	for _, top := range leads {
+		if top.StoryID != nil && strings.TrimSpace(derefStr(top.ThumbnailURL)) == "" {
+			missingThumbStoryIDs = append(missingThumbStoryIDs, *top.StoryID)
+		}
+	}
+	siblingThumbByStory := make(map[uuid.UUID]string, len(missingThumbStoryIDs))
+	if len(missingThumbStoryIDs) > 0 {
+		type thumbRow struct {
+			StoryID      uuid.UUID
+			ThumbnailURL string
+		}
+		var rows []thumbRow
+		thumbQuery := db.Model(&models.ContentItem{}).
+			Select("DISTINCT ON (story_id) story_id, thumbnail_url").
+			Where("tenant_id = ? AND story_id IN ? AND status = ? AND thumbnail_url IS NOT NULL AND thumbnail_url != '' AND "+newsRetentionFeedPredicate, tenantID, missingThumbStoryIDs, models.ContentStatusReady)
+		thumbQuery = applyActiveGenerationMembership(db, thumbQuery, tenantID, "news", "story", "content_items.story_id")
+		thumbQuery = applyActiveGenerationMembership(db, thumbQuery, tenantID, "news", "news_item", "content_items.public_id")
+		thumbQuery.Order("story_id, COALESCE(published_at, created_at) DESC").Scan(&rows)
+		for _, r := range rows {
+			if strings.TrimSpace(r.ThumbnailURL) != "" {
+				siblingThumbByStory[r.StoryID] = strings.TrimSpace(r.ThumbnailURL)
+			}
+		}
+	}
 	for _, top := range leads {
 		if top.StoryID == nil {
 			continue
@@ -1107,6 +1194,10 @@ func leadSummariesByStory(
 		if t.LastMemberAt != nil {
 			lastMemberAt = *t.LastMemberAt
 		}
+		thumbURL := strings.TrimSpace(derefStr(top.ThumbnailURL))
+		if thumbURL == "" {
+			thumbURL = siblingThumbByStory[sid]
+		}
 		out[sid] = StorySummary{
 			StoryID:        sid,
 			LeadID:         top.PublicID,
@@ -1114,9 +1205,10 @@ func leadSummariesByStory(
 			LastMemberAt:   lastMemberAt,
 			Lifecycle:      storyLifecycle(circ.Policy, circ.Window, lastMemberAt, memberCount, false),
 			Category:       derefStr(t.Category),
+			TopicTags:      []string(top.TopicTags),
 			Title:          derefStr(top.Title),
 			Excerpt:        derefStr(top.Excerpt),
-			ThumbnailURL:   derefStr(top.ThumbnailURL),
+			ThumbnailURL:   thumbURL,
 			SourceName:     derefStr(top.SourceName),
 			SourceImageURL: sourceImageForItem(top, sourceImageByFeedURL),
 			Format:         derefStr(top.Format),

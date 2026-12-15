@@ -50,6 +50,7 @@ type CanonicalPlan struct {
 	Cancellation        string         `json:"cancellation"`
 	Rollback            string         `json:"rollback"`
 	Contingencies       []string       `json:"contingencies"`
+	EstimateDigest      string         `json:"estimate_digest,omitempty"`
 }
 
 func (plan CanonicalPlan) Validate() error {

@@ -45,6 +45,7 @@ const (
 	SourceTypeWebsite  SourceType = "WEBSITE"
 	SourceTypeTelegram SourceType = "TELEGRAM"
 	SourceTypeTwitter  SourceType = "TWITTER"
+	SourceTypeReddit   SourceType = "REDDIT"
 	SourceTypePodcast  SourceType = "PODCAST"
 	SourceTypeYouTube  SourceType = "YOUTUBE"
 	SourceTypeUpload   SourceType = "UPLOAD"
@@ -77,6 +78,7 @@ var NewsSourceTypes = []SourceType{
 	SourceTypeWebsite,
 	SourceTypeTelegram,
 	SourceTypeTwitter,
+	SourceTypeReddit,
 }
 
 // ContentStatus enum

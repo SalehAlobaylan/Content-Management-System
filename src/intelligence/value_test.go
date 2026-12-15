@@ -256,3 +256,114 @@ func TestValueStaysBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestOutlierPriorShrinkageAndNeutralCases(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	if got := OutlierPriorScore(nil, 1.5, 5); got != 0 {
+		t.Fatalf("nil signal must yield 0, got %f", got)
+	}
+	if got := OutlierPriorScore(&models.MediaUpstreamSignal{SampleSize: 4, OutlierMultiplier: f(9.0)}, 1.5, 5); got != 0 {
+		t.Fatalf("sample_size < 5 must yield 0, got %f", got)
+	}
+	if got := OutlierPriorScore(&models.MediaUpstreamSignal{SampleSize: 12, OutlierMultiplier: f(1.0)}, 1.5, 5); got != 0 {
+		t.Fatalf("1.0x multiplier must yield 0, got %f", got)
+	}
+	p2 := OutlierPriorScore(&models.MediaUpstreamSignal{SampleSize: 12, OutlierMultiplier: f(2.0)}, 1.5, 5)
+	p5 := OutlierPriorScore(&models.MediaUpstreamSignal{SampleSize: 12, OutlierMultiplier: f(5.0)}, 1.5, 5)
+	p10 := OutlierPriorScore(&models.MediaUpstreamSignal{SampleSize: 12, OutlierMultiplier: f(10.0)}, 1.5, 5)
+	if !(p2 > 0.25 && p2 < 0.38 && p5 > p2 && p10 > p5 && p10 < 0.70) {
+		t.Fatalf("unexpected shrinkage progression: p2=%f p5=%f p10=%f", p2, p5, p10)
+	}
+}
+
+func TestOutlierPriorZeroWeightPreservesLegacyExactScore(t *testing.T) {
+	id := uuid.New()
+	mult := 8.5
+	item := mediaItem(func(i *models.ContentItem) {
+		i.PublicID = id
+		i.ImpressionCount = 5
+	})
+	tuning := DefaultTuning() // OutlierPriorWeight == 0.0
+	baseCtx := batchContext{
+		completes: map[string]int64{},
+		views:     map[string]int64{},
+		recent:    map[string]int64{},
+		tuning:    tuning,
+	}
+	withSigCtx := baseCtx
+	withSigCtx.upstreamSignals = map[string]models.MediaUpstreamSignal{
+		id.String(): {ContentItemID: id, SampleSize: 20, OutlierMultiplier: &mult},
+	}
+	vBase := scoreWithContext(item, baseCtx)
+	vWith := scoreWithContext(item, withSigCtx)
+	if math.Abs(vBase.Value-vWith.Value) > 1e-12 || vWith.Breakdown.OutlierPriorLift != 0 {
+		t.Fatalf("zero weight must preserve exact legacy score: base=%f with=%f lift=%f", vBase.Value, vWith.Value, vWith.Breakdown.OutlierPriorLift)
+	}
+}
+
+func TestOutlierPriorDecaysToZeroAndPreservesChapterIndependence(t *testing.T) {
+	parentWeak := uuid.New()
+	parentViral := uuid.New()
+	childStrong := uuid.New()
+	childWeak := uuid.New()
+	multWeak := 0.4
+	multViral := 9.0
+
+	tuning := DefaultTuning()
+	tuning.OutlierPriorWeight = 0.20
+
+	// Phase 1: Cold-start exploring items (0 impressions) — viral parent's child gets positive lift.
+	exploringStrong := mediaItem(func(i *models.ContentItem) {
+		i.PublicID = childStrong
+		i.ParentContentItemID = &parentWeak
+		i.ImpressionCount = 0
+	})
+	exploringViral := mediaItem(func(i *models.ContentItem) {
+		i.PublicID = childWeak
+		i.ParentContentItemID = &parentViral
+		i.ImpressionCount = 0
+	})
+	coldCtx := batchContext{
+		completes: map[string]int64{},
+		views:     map[string]int64{},
+		recent:    map[string]int64{},
+		tuning:    tuning,
+		upstreamSignals: map[string]models.MediaUpstreamSignal{
+			parentWeak.String():  {ContentItemID: parentWeak, SampleSize: 15, OutlierMultiplier: &multWeak},
+			parentViral.String(): {ContentItemID: parentViral, SampleSize: 15, OutlierMultiplier: &multViral},
+		},
+	}
+	coldViral := scoreWithContext(exploringViral, coldCtx)
+	coldNormal := scoreWithContext(exploringStrong, coldCtx)
+	if coldViral.Breakdown.OutlierPriorLift <= 0 || coldViral.Value <= coldNormal.Value {
+		t.Fatalf("expected cold-start lift for viral parent child: viral=%f (lift=%f) normal=%f", coldViral.Value, coldViral.Breakdown.OutlierPriorLift, coldNormal.Value)
+	}
+
+	// Phase 2: Established items (impressions >= ExploreImpressionTarget) —
+	// external outlier prior MUST decay to 0, and high-completion child of 0.4x
+	// parent MUST outrank low-completion child of 9.0x parent.
+	estStrong := mediaItem(func(i *models.ContentItem) {
+		i.PublicID = childStrong
+		i.ParentContentItemID = &parentWeak
+		i.ImpressionCount = 120
+		i.LikeCount = 15
+	})
+	estWeak := mediaItem(func(i *models.ContentItem) {
+		i.PublicID = childWeak
+		i.ParentContentItemID = &parentViral
+		i.ImpressionCount = 120
+		i.LikeCount = 1
+	})
+	estCtx := coldCtx
+	estCtx.views = map[string]int64{childStrong.String(): 100, childWeak.String(): 100}
+	estCtx.completes = map[string]int64{childStrong.String(): 75, childWeak.String(): 8}
+
+	vStrong := scoreWithContext(estStrong, estCtx)
+	vWeak := scoreWithContext(estWeak, estCtx)
+	if vWeak.Breakdown.OutlierPriorLift != 0 {
+		t.Fatalf("established item must have 0 outlier prior lift, got %f", vWeak.Breakdown.OutlierPriorLift)
+	}
+	if vStrong.Value <= vWeak.Value {
+		t.Fatalf("chapter independence violated: strong child of 0.4x parent (%f) must outrank weak child of 9.0x parent (%f)", vStrong.Value, vWeak.Value)
+	}
+}

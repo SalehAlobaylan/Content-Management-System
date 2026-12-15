@@ -25,8 +25,34 @@ func NewPlanStore(db *gorm.DB, signingKey []byte) *PlanStore {
 }
 
 func (store *PlanStore) CreatePlan(ctx context.Context, plan CanonicalPlan, expiresAt time.Time) (models.OperatorActionPlan, error) {
+	return store.CreatePlanWithEstimate(ctx, plan, nil, expiresAt)
+}
+
+// CreatePlanWithEstimate binds a pure-arithmetic pre-flight OperatorCostEstimate
+// into the signed CanonicalPlan envelope (via EstimateDigest) before signing
+// and persisting the immutable plan row.
+func (store *PlanStore) CreatePlanWithEstimate(ctx context.Context, plan CanonicalPlan, estimate *OperatorCostEstimate, expiresAt time.Time) (models.OperatorActionPlan, error) {
 	if expiresAt.Before(store.now()) {
 		return models.OperatorActionPlan{}, fmt.Errorf("%w: plan expiry must be in the future", ErrInvalidContract)
+	}
+	var estimateJSON datatypes.JSON
+	var estimationBasis string
+	var estimateDigest string
+	if estimate != nil {
+		estCopy := *estimate
+		digest, err := ComputeEstimateDigest(estCopy)
+		if err != nil {
+			return models.OperatorActionPlan{}, err
+		}
+		estCopy.EstimateDigest = digest
+		rawEst, err := json.Marshal(estCopy)
+		if err != nil {
+			return models.OperatorActionPlan{}, fmt.Errorf("marshal cost estimate: %w", err)
+		}
+		estimateJSON = datatypes.JSON(rawEst)
+		estimationBasis = estCopy.EstimationBasis
+		estimateDigest = digest
+		plan.EstimateDigest = digest
 	}
 	if err := plan.Validate(); err != nil {
 		return models.OperatorActionPlan{}, err
@@ -43,6 +69,7 @@ func (store *PlanStore) CreatePlan(ctx context.Context, plan CanonicalPlan, expi
 		TenantID: plan.TenantID, ActorID: plan.ActorID, ToolKey: plan.ToolKey, ToolVersion: plan.ToolVersion,
 		State: "awaiting_approval", RiskTier: string(plan.RiskTier), CanonicalPlan: datatypes.JSON(payload),
 		EvidenceFingerprint: plan.EvidenceFingerprint, AccessVersion: plan.AccessVersion, Digest: digest, Signature: signature,
+		CostEstimate: estimateJSON, EstimationBasis: estimationBasis, EstimateDigest: estimateDigest,
 		IdempotencyKey: plan.PlanID, ExpiresAt: expiresAt,
 	}
 	err = store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -83,8 +110,18 @@ func (store *PlanStore) DecodeStoredPlan(stored models.OperatorActionPlan) (Cano
 		return CanonicalPlan{}, ToolDescriptor{}, err
 	}
 	descriptor, ok := DefaultToolCatalog().Lookup(plan.ToolKey)
-	if !ok || descriptor.Validate() != nil || plan.ToolVersion != descriptor.Version || plan.Cancellation != descriptor.Cancellation || plan.Rollback != descriptor.Rollback || !sameStrings(plan.Contingencies, descriptor.Contingencies) || stored.ToolKey != plan.ToolKey || stored.ToolVersion != plan.ToolVersion || stored.TenantID != plan.TenantID || stored.ActorID != plan.ActorID || stored.EvidenceFingerprint != plan.EvidenceFingerprint || stored.AccessVersion != plan.AccessVersion || stored.IdempotencyKey != plan.PlanID || stored.RiskTier != string(plan.RiskTier) {
+	if !ok || descriptor.Validate() != nil || plan.ToolVersion != descriptor.Version || plan.Cancellation != descriptor.Cancellation || plan.Rollback != descriptor.Rollback || !sameStrings(plan.Contingencies, descriptor.Contingencies) || stored.ToolKey != plan.ToolKey || stored.ToolVersion != plan.ToolVersion || stored.TenantID != plan.TenantID || stored.ActorID != plan.ActorID || stored.EvidenceFingerprint != plan.EvidenceFingerprint || stored.AccessVersion != plan.AccessVersion || stored.IdempotencyKey != plan.PlanID || stored.RiskTier != string(plan.RiskTier) || strings.TrimSpace(stored.EstimateDigest) != strings.TrimSpace(plan.EstimateDigest) {
 		return CanonicalPlan{}, ToolDescriptor{}, fmt.Errorf("%w: stored plan metadata does not match its signed envelope", ErrInvalidContract)
+	}
+	if strings.TrimSpace(stored.EstimateDigest) != "" {
+		var storedEst OperatorCostEstimate
+		if err := json.Unmarshal(stored.CostEstimate, &storedEst); err != nil {
+			return CanonicalPlan{}, ToolDescriptor{}, fmt.Errorf("%w: stored cost estimate cannot be decoded", ErrInvalidContract)
+		}
+		recomputed, err := ComputeEstimateDigest(storedEst)
+		if err != nil || recomputed != strings.TrimSpace(stored.EstimateDigest) || strings.TrimSpace(storedEst.EstimateDigest) != strings.TrimSpace(stored.EstimateDigest) {
+			return CanonicalPlan{}, ToolDescriptor{}, fmt.Errorf("%w: stored cost estimate digest tampered", ErrInvalidContract)
+		}
 	}
 	return plan, descriptor, nil
 }
@@ -116,6 +153,16 @@ func (store *PlanStore) ApprovePlan(ctx context.Context, planID uint, snapshot A
 		}
 		if plan.State != "awaiting_approval" || !now.Before(plan.ExpiresAt) || plan.ActorID != actorID || plan.TenantID != snapshot.TenantID || plan.AccessVersion != snapshot.AccessVersion || canonical.ActorID != actorID {
 			return fmt.Errorf("%w: plan approval preconditions changed", ErrInvalidContract)
+		}
+		if strings.TrimSpace(plan.EstimateDigest) != "" {
+			var storedEst OperatorCostEstimate
+			if err := json.Unmarshal(plan.CostEstimate, &storedEst); err != nil {
+				return fmt.Errorf("%w: stored cost estimate invalid", ErrInvalidContract)
+			}
+			freshEst := EstimatePlanCost(tx, plan.TenantID, plan.ToolKey, canonical.TargetIDs, now)
+			if err := VerifyPlanEstimateFresh(storedEst, freshEst); err != nil {
+				return err
+			}
 		}
 		tier := plan.RiskTier
 		if tier != string(RiskRoutine) && tier != string(RiskHigh) {

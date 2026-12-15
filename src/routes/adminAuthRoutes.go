@@ -68,6 +68,8 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	workloadAdmin.POST("/permits/:id/revoke", controllers.RevokeWorkloadPermit)
 
 	adminGroup.GET("/sources", perm("source", "read"), controllers.ListContentSources)
+	adminGroup.GET("/sources/pulling-environment", perm("source", "read"), controllers.GetSourcesPullingEnvironment)
+	adminGroup.POST("/sources/pulling-budget/reconcile", perm("source", "write"), controllers.ReconcileStalePullingBudget)
 	adminGroup.GET("/sources/news/collection", perm("source", "read"), controllers.GetNewsCollectionStatus)
 	adminGroup.POST("/sources/news/operations/preview", perm("source", "write"), controllers.PreviewNewsSourceOperation)
 	adminGroup.POST("/sources/news/operations/:operation/apply", perm("source", "write"), controllers.ApplyNewsSourceOperation)
@@ -283,6 +285,7 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.POST("/content/:id/transcript/approve", perm("content", "publish"), controllers.JourneyMutationVersion, controllers.ApproveTranscript)
 	adminGroup.DELETE("/content/:id/transcript/approve", perm("content", "publish"), controllers.UnapproveTranscript)
 	adminGroup.GET("/content/:id/transcripts/compare", perm("content", "read"), controllers.CompareTranscripts)
+	adminGroup.POST("/content/:id/prescreen-override", perm("content", "write"), controllers.AdminOverridePrescreen)
 
 	// Intelligence — Content Flags
 	adminGroup.GET("/intelligence/flags", perm("content", "read"), controllers.ListContentFlags)
@@ -355,6 +358,7 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.GET("/storage/sweep-runs", perm("aggregation", "read"), controllers.ListSweepRuns)
 	adminGroup.GET("/storage/artifact-events", perm("aggregation", "read"), controllers.ListStorageArtifactEvents)
 	adminGroup.POST("/storage/reconcile", perm("aggregation", "manage"), controllers.ReconcileStorage)
+	adminGroup.POST("/storage/reconcile/quarantine-missing", perm("aggregation", "manage"), controllers.QuarantineMissingStorageItems)
 	adminGroup.GET("/storage/operations", perm("aggregation", "read"), controllers.GetStorageOperations)
 
 	// Media Circulation — advisory verdict/recommendation layer (reads storage-health,
@@ -610,6 +614,20 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.POST("/ai-spend/override/confirm", perm("content", "write"), controllers.ConfirmAISpendOverride)
 	adminGroup.GET("/ai-spend/invoices", perm("content", "read"), controllers.ListAISpendInvoices)
 	adminGroup.PUT("/ai-spend/invoices", perm("content", "write"), controllers.UpsertAISpendInvoice)
+
+	// External Provider Mesh & Data Economics (Plan 01).
+	adminGroup.GET("/economics/external-providers/policies", perm("content", "read"), controllers.AdminListExternalProviderPolicies)
+	adminGroup.PUT("/economics/external-providers/policies/:capability", perm("content", "write"), controllers.AdminUpdateExternalProviderPolicy)
+	adminGroup.GET("/economics/external-providers/health", perm("content", "read"), controllers.AdminListExternalAdapterHealth)
+	adminGroup.GET("/enrichment/decision/policies", perm("content", "read"), controllers.AdminListDecisionPolicies)
+	adminGroup.PUT("/enrichment/decision/policies/:task_key", perm("content", "write"), controllers.AdminUpdateDecisionPolicy)
+	adminGroup.GET("/enrichment/decision/calibration", perm("content", "read"), controllers.AdminGetDecisionCalibration)
+	adminGroup.GET("/social-pulse/status", perm("content", "read"), controllers.AdminGetSocialPulseStatus)
+	adminGroup.PUT("/social-pulse/policy", perm("content", "write"), controllers.AdminUpdateSocialPulsePolicy)
+	adminGroup.GET("/social-pulse/signals", perm("content", "read"), controllers.AdminListSocialPulseSignals)
+	adminGroup.GET("/social-pulse/trending-overrides", perm("content", "read"), controllers.AdminListTrendingOverrides)
+	adminGroup.POST("/social-pulse/trending-overrides", perm("content", "write"), controllers.AdminCreateTrendingOverride)
+	adminGroup.DELETE("/social-pulse/trending-overrides/:id", perm("content", "write"), controllers.AdminDeleteTrendingOverride)
 
 	// Real User Experience (RUX) — browser-observed reliability cockpit. Reuses
 	// the `feed` permission resource (consumer-edge experience, same family).

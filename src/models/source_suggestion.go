@@ -49,6 +49,12 @@ type SourceSuggestion struct {
 	// suggestions (citation_count, cocitation_count, authority, relevance, trend).
 	Evidence datatypes.JSON `gorm:"type:jsonb" json:"evidence,omitempty"`
 
+	// Plan 02 outlier momentum & short-form bridge provenance signals.
+	OutlierHitRate    *float64       `gorm:"type:double precision" json:"outlier_hit_rate,omitempty"`
+	BreakoutRatio     *float64       `gorm:"type:double precision" json:"breakout_ratio,omitempty"`
+	OutlierSampleSize *int           `gorm:"type:integer" json:"outlier_sample_size,omitempty"`
+	BridgeProvenance  datatypes.JSON `gorm:"type:jsonb" json:"bridge_provenance,omitempty"`
+
 	DiscoveredVia string `gorm:"type:varchar(20)" json:"discovered_via,omitempty"`
 
 	// Category ('news' | 'media') — defaulted by type at ingest, carried to the

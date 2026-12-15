@@ -1,8 +1,11 @@
 package controllers
 
 import (
+	"content-management-system/src/intelligence"
 	"content-management-system/src/models"
 	"encoding/json"
+	"fmt"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,25 +60,54 @@ func computeAtomizeNowRecommendations(db *gorm.DB, tenantID string, overrides me
 		Limit(mediaCircAtomizationRecCap).
 		Find(&parents)
 
+	parentIDs := make([]uuid.UUID, 0, len(parents))
+	for _, parent := range parents {
+		parentIDs = append(parentIDs, parent.PublicID)
+	}
+	signalByParent := make(map[uuid.UUID]models.MediaUpstreamSignal, len(parentIDs))
+	if len(parentIDs) > 0 {
+		var signals []models.MediaUpstreamSignal
+		if err := db.Where("tenant_id = ? AND content_item_id IN ?", tenantID, parentIDs).Find(&signals).Error; err == nil {
+			for _, sig := range signals {
+				signalByParent[sig.ContentItemID] = sig
+			}
+		}
+	}
+
 	out := make([]circulationRecInput, 0, len(parents))
 	for _, parent := range parents {
 		if row, ok := mediaCircAtomizationBlockingOverride(overrides, parent.PublicID); ok {
 			out = append(out, protectedAtomizationOverrideRec(parent, row))
 			continue
 		}
+		score := float64(*parent.DurationSec) / 3600.0
+		reasons := []string{"Parent is over 40 minutes, has transcript, and has no active/completed atomization run."}
+		metrics := map[string]interface{}{
+			"duration_sec": parent.DurationSec,
+			"source_name":  stringPtrValue(parent.SourceName),
+		}
+		if sig, ok := signalByParent[parent.PublicID]; ok {
+			prior := intelligence.OutlierPriorScore(&sig, 1.5, 5)
+			if prior > 0 {
+				score += prior
+				metrics["outlier_prior"] = prior
+				if sig.OutlierMultiplier != nil {
+					metrics["outlier_multiplier"] = *sig.OutlierMultiplier
+					reasons = append(reasons, fmt.Sprintf("Prioritized by upstream outlier signal (%.1f× channel median, n=%d).", *sig.OutlierMultiplier, sig.SampleSize))
+				}
+			}
+		}
 		out = append(out, circulationRecInput{
 			SubjectID:   parent.PublicID,
 			SubjectKind: "content_item",
 			Verdict:     mediaCircVerdictAtomizeNow,
 			Action:      "atomize",
-			Score:       float64(*parent.DurationSec) / 3600.0,
-			Reasons:     []string{"Parent is over 40 minutes, has transcript, and has no active/completed atomization run."},
-			Metrics: map[string]interface{}{
-				"duration_sec": parent.DurationSec,
-				"source_name":  stringPtrValue(parent.SourceName),
-			},
+			Score:       score,
+			Reasons:     reasons,
+			Metrics:     metrics,
 		})
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
 	return out
 }
 

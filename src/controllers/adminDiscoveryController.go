@@ -5,6 +5,8 @@ import (
 	"content-management-system/src/models"
 	"content-management-system/src/utils"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strconv"
@@ -464,6 +466,10 @@ func ApproveSuggestion(c *gin.Context) {
 
 	source, err := approveSuggestionTx(db, principal.TenantID, &suggestion)
 	if err != nil {
+		if errors.Is(err, errSuggestionNotApprovable) {
+			c.JSON(http.StatusUnprocessableEntity, authErrorResponse{Message: err.Error(), Code: "SUGGESTION_NOT_APPROVABLE"})
+			return
+		}
 		if lifecycle.IsConflict(err) || lifecycle.IsIntakePaused(err) {
 			if lifecycle.IsIntakePaused(err) {
 				c.JSON(http.StatusConflict, authErrorResponse{Message: "Source intake is paused by an active Content Reset operation", Code: "SOURCE_ADMISSION_PAUSED"})
@@ -900,11 +906,28 @@ func UpdateDiscoveryConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Invalid request: " + err.Error(), Code: "INVALID_REQUEST"})
 		return
 	}
-	for _, v := range []float64{req.MinConfidence, req.MinRelevance, req.DupThreshold, req.DupPenalty} {
+	for _, v := range []float64{req.MinConfidence, req.MinRelevance, req.DupThreshold, req.DupPenalty, req.WeightOutlier} {
 		if v < 0 || v > 1 {
 			c.JSON(http.StatusBadRequest, authErrorResponse{Message: "thresholds must be in [0,1]", Code: "INVALID_RANGE"})
 			return
 		}
+	}
+	switch req.MediaInitialBackfillStrategy {
+	case "newest_only", "hybrid_outlier":
+	default:
+		req.MediaInitialBackfillStrategy = "newest_only"
+	}
+	if req.MediaInitialNewestCount < 0 {
+		req.MediaInitialNewestCount = 0
+	}
+	if req.MediaInitialOutlierCount < 0 {
+		req.MediaInitialOutlierCount = 0
+	}
+	if req.OutlierMinSampleSize < 3 {
+		req.OutlierMinSampleSize = 5
+	}
+	if req.OutlierMinMultiplier < 1.0 {
+		req.OutlierMinMultiplier = 2.0
 	}
 	if req.SweepIntervalHours < 1 {
 		req.SweepIntervalHours = 1
@@ -1705,9 +1728,81 @@ func mapMediaSourceRecentItemResponse(item models.ContentItem) mediaSourceRecent
 	}
 }
 
+var errSuggestionNotApprovable = errors.New("suggestion_not_approvable")
+
+// validateSuggestionApprovable enforces Plan 02 hard quarantines:
+//  1. Short-form TikTok/Instagram accounts may never become ContentSources.
+//  2. Unresolvable Spotify-only shows (playback_acquirable=false) cannot be approved.
+func validateSuggestionApprovable(suggestion *models.SourceSuggestion) error {
+	if suggestion == nil {
+		return fmt.Errorf("%w: suggestion is nil", errSuggestionNotApprovable)
+	}
+	switch strings.ToUpper(strings.TrimSpace(string(suggestion.Type))) {
+	case "TIKTOK", "INSTAGRAM":
+		return fmt.Errorf("%w: short-form %s accounts cannot be approved as direct sources; resolve to parent YouTube/podcast first", errSuggestionNotApprovable, suggestion.Type)
+	}
+	if len(suggestion.Health) > 0 {
+		var h struct {
+			PlaybackAcquirable *bool `json:"playback_acquirable"`
+		}
+		if json.Unmarshal(suggestion.Health, &h) == nil && h.PlaybackAcquirable != nil && !*h.PlaybackAcquirable {
+			return fmt.Errorf("%w: source has no acquirable RSS or YouTube playback feed", errSuggestionNotApprovable)
+		}
+	}
+	return nil
+}
+
+// buildMediaInitialBackfillSettings builds the storage-guarded initial backfill
+// settings for newly approved media sources, guaranteeing total pulls never
+// exceed cfg.MediaInitialMaxEpisodes when > 0.
+func buildMediaInitialBackfillSettings(cfg models.DiscoveryConfig) map[string]interface{} {
+	settings := defaultMediaAtomizationPolicy()
+	if cfg.MediaInitialMaxEpisodes > 0 {
+		settings["max_results"] = cfg.MediaInitialMaxEpisodes
+		settings["initial_atomization_limit"] = cfg.MediaInitialMaxEpisodes
+	}
+	strategy := cfg.MediaInitialBackfillStrategy
+	if strategy != "hybrid_outlier" {
+		strategy = "newest_only"
+	}
+	settings["initial_backfill_strategy"] = strategy
+	newest := cfg.MediaInitialNewestCount
+	if newest < 0 {
+		newest = 0
+	}
+	outlier := cfg.MediaInitialOutlierCount
+	if outlier < 0 {
+		outlier = 0
+	}
+	if cfg.MediaInitialMaxEpisodes > 0 && newest+outlier > cfg.MediaInitialMaxEpisodes {
+		if newest > cfg.MediaInitialMaxEpisodes {
+			newest = cfg.MediaInitialMaxEpisodes
+			outlier = 0
+		} else {
+			outlier = cfg.MediaInitialMaxEpisodes - newest
+		}
+	}
+	settings["initial_newest_count"] = newest
+	settings["initial_outlier_count"] = outlier
+	minSample := cfg.OutlierMinSampleSize
+	if minSample < 3 {
+		minSample = 5
+	}
+	minMult := cfg.OutlierMinMultiplier
+	if minMult < 1.0 {
+		minMult = 2.0
+	}
+	settings["outlier_min_sample_size"] = minSample
+	settings["outlier_min_multiplier"] = minMult
+	return settings
+}
+
 // approveSuggestionTx creates (or links to an existing) ContentSource from a
 // suggestion, idempotently, and marks the suggestion APPROVED.
 func approveSuggestionTx(db *gorm.DB, tenantID string, suggestion *models.SourceSuggestion) (*models.ContentSource, error) {
+	if err := validateSuggestionApprovable(suggestion); err != nil {
+		return nil, err
+	}
 	var result models.ContentSource
 	err := db.Transaction(func(tx *gorm.DB) error {
 		// Already approved → return the linked source if it still exists.
@@ -1742,15 +1837,27 @@ func approveSuggestionTx(db *gorm.DB, tenantID string, suggestion *models.Source
 		var apiConfig datatypes.JSON
 		var sourceMetadata datatypes.JSON
 		if category == models.SourceCategoryMedia {
-			settings := defaultMediaAtomizationPolicy()
-			if cfg := loadDiscoveryConfig(db, tenantID); cfg.MediaInitialMaxEpisodes > 0 {
-				settings["max_results"] = cfg.MediaInitialMaxEpisodes
-				settings["initial_atomization_limit"] = cfg.MediaInitialMaxEpisodes
-			}
+			cfg := loadDiscoveryConfig(db, tenantID)
+			settings := buildMediaInitialBackfillSettings(cfg)
 			if raw, err := json.Marshal(settings); err == nil {
 				apiConfig = datatypes.JSON(raw)
 			}
 			meta := map[string]interface{}{}
+			if suggestion.OutlierHitRate != nil {
+				meta["outlier_hit_rate"] = *suggestion.OutlierHitRate
+			}
+			if suggestion.BreakoutRatio != nil {
+				meta["breakout_ratio"] = *suggestion.BreakoutRatio
+			}
+			if suggestion.OutlierSampleSize != nil {
+				meta["outlier_sample_size"] = *suggestion.OutlierSampleSize
+			}
+			if len(suggestion.BridgeProvenance) > 0 {
+				var bridge map[string]interface{}
+				if json.Unmarshal(suggestion.BridgeProvenance, &bridge) == nil {
+					meta["bridge_provenance"] = bridge
+				}
+			}
 			if len(suggestion.Health) > 0 {
 				var health map[string]interface{}
 				if json.Unmarshal(suggestion.Health, &health) == nil {

@@ -24,6 +24,9 @@ type OperatorActionPlan struct {
 	AccessVersion       string         `json:"access_version"`
 	Digest              string         `json:"digest"`
 	Signature           string         `json:"-"`
+	CostEstimate        datatypes.JSON `gorm:"type:jsonb" json:"cost_estimate,omitempty"`
+	EstimationBasis     string         `gorm:"type:varchar(24)" json:"estimation_basis,omitempty"`
+	EstimateDigest      string         `gorm:"type:char(64)" json:"estimate_digest,omitempty"`
 	IdempotencyKey      string         `json:"idempotency_key"`
 	ExpiresAt           time.Time      `json:"expires_at"`
 	ClaimToken          *uuid.UUID     `gorm:"type:uuid" json:"-"`

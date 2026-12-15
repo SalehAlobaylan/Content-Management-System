@@ -218,6 +218,16 @@ type youtubeAggResponse struct {
 	SubscriberCount int64  `json:"subscriberCount"`
 }
 
+type previewPullTrace struct {
+	Origin         string  `json:"origin"`
+	OriginLabel    string  `json:"origin_label"`
+	AdapterID      *string `json:"adapter_id"`
+	TierUsed       *int    `json:"tier_used"`
+	Cached         bool    `json:"cached"`
+	SettledCostUSD *string `json:"settled_cost_usd"`
+	LatencyMS      int64   `json:"latency_ms"`
+}
+
 type previewSourceResponse struct {
 	Success    bool                `json:"success"`
 	Message    string              `json:"message"`
@@ -225,6 +235,7 @@ type previewSourceResponse struct {
 	Normalized int                 `json:"normalized"`
 	Skipped    int                 `json:"skipped"`
 	Errors     int                 `json:"errors"`
+	PullTrace  *previewPullTrace   `json:"pull_trace,omitempty"`
 	Items      []previewSourceItem `json:"items"`
 }
 
@@ -1692,7 +1703,7 @@ func proxyAggregationRequest(
 		req.Header.Set("Authorization", authorizationHeader)
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 35 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"bytes"
+	"content-management-system/src/feedcontract"
 	"content-management-system/src/intelligence"
 	"content-management-system/src/lifecycle"
 	"content-management-system/src/models"
@@ -130,7 +131,17 @@ func readStorageContentTotals(db *gorm.DB, tenantID string) (map[string]contentS
 		Bytes int64
 		Count int64
 	}
-	err := db.Model(&models.ContentItem{}).Select("type, COALESCE(SUM(file_size_bytes),0) as bytes, COUNT(*) as count").Where("tenant_id = ? AND status != ?", tenantID, models.ContentStatusArchived).Group("type").Scan(&rows).Error
+	query := db.Model(&models.ContentItem{}).
+		Select("type, COALESCE(SUM(file_size_bytes),0) as bytes, COUNT(*) as count").
+		Where("tenant_id = ? AND status != ?", tenantID, models.ContentStatusArchived)
+	if feedcontract.SupportsStorageStateSchema(db) {
+		query = query.Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
+			models.StorageStateMissing,
+			models.StorageStateRecoverableDeleted,
+			models.StorageStateUnrecoverable,
+		})
+	}
+	err := query.Group("type").Scan(&rows).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -315,7 +326,12 @@ func buildCandidateQuery(db *gorm.DB, f candidateFilter) *gorm.DB {
 	q := db.Model(&models.ContentItem{}).
 		Where("tenant_id = ?", f.tenantID).
 		Where("(media_url IS NOT NULL OR thumbnail_url IS NOT NULL)").
-		Where("status != ?", models.ContentStatusArchived)
+		Where("status != ?", models.ContentStatusArchived).
+		Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
+			models.StorageStateMissing,
+			models.StorageStateRecoverableDeleted,
+			models.StorageStateUnrecoverable,
+		})
 
 	// Exploration guard (W1): a READY feed unit that is still exploring — or
 	// was never scored at all — is "unseen", not "unpopular". Destroying its
@@ -335,12 +351,7 @@ func buildCandidateQuery(db *gorm.DB, f candidateFilter) *gorm.DB {
 		// Failed/missing rows with only thumbnails are storage-accounting
 		// liabilities, not quality-worker candidates.
 		q = q.Where("media_url IS NOT NULL").
-			Where("status != ?", models.ContentStatusFailed).
-			Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
-				models.StorageStateMissing,
-				models.StorageStateRecoverableDeleted,
-				models.StorageStateUnrecoverable,
-			})
+			Where("status != ?", models.ContentStatusFailed)
 	}
 
 	if f.excludeColdTier {
@@ -1286,37 +1297,7 @@ func ListSweepRuns(c *gin.Context) {
 	c.JSON(http.StatusOK, sweepRunsResponse{Data: runs, Total: total})
 }
 
-// -----------------------------------------------------------------------------
-// Reconcile (S3 LIST vs DB)
-// -----------------------------------------------------------------------------
-
-type reconcileResponse struct {
-	OrphanKeys          []string `json:"orphan_keys"`     // in S3, not in DB
-	MissingObjects      []string `json:"missing_objects"` // in DB (media_url set), not in S3
-	OrphanCount         int      `json:"orphan_count"`
-	MissingCount        int      `json:"missing_count"`
-	ScannedObjectCount  int      `json:"scanned_object_count,omitempty"`
-	ScannedCMSItemCount int      `json:"scanned_cms_item_count,omitempty"`
-	Partial             bool     `json:"partial,omitempty"`
-	TruncatedReason     string   `json:"truncated_reason,omitempty"`
-}
-
-// ReconcileStorage handles POST /admin/storage/reconcile
-func ReconcileStorage(c *gin.Context) {
-	if _, ok := requireAdminPrincipal(c); !ok {
-		return
-	}
-	body, status, err := proxyAggregationGet(c.GetHeader("Authorization"), "/admin/storage/reconcile")
-	if err != nil {
-		c.JSON(http.StatusBadGateway, authErrorResponse{Message: err.Error(), Code: "RECONCILE_FAILED"})
-		return
-	}
-	if status >= 300 {
-		c.Data(status, "application/json", body)
-		return
-	}
-	c.Data(http.StatusOK, "application/json", body)
-}
+// ReconcileStorage and QuarantineMissingStorageItems live in adminStorageReconcile.go.
 
 // -----------------------------------------------------------------------------
 // Helpers

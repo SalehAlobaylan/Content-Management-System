@@ -29,9 +29,13 @@ type suggestionCandidate struct {
 	Language      *string                  `json:"language"`
 	CanonicalKey  string                   `json:"canonical_key"`
 	Confidence    float64                  `json:"confidence"`
-	Health        map[string]interface{}   `json:"health"`
-	SampleItems   []map[string]interface{} `json:"sample_items"`
-	DiscoveredVia string                   `json:"discovered_via"`
+	Health            map[string]interface{}   `json:"health"`
+	SampleItems       []map[string]interface{} `json:"sample_items"`
+	DiscoveredVia     string                   `json:"discovered_via"`
+	OutlierHitRate    *float64                 `json:"outlier_hit_rate,omitempty"`
+	BreakoutRatio     *float64                 `json:"breakout_ratio,omitempty"`
+	OutlierSampleSize *int                     `json:"outlier_sample_size,omitempty"`
+	BridgeProvenance  map[string]interface{}   `json:"bridge_provenance,omitempty"`
 }
 
 type internalSourceSuggestionsRequest struct {
@@ -94,21 +98,35 @@ func InternalCreateSourceSuggestions(c *gin.Context) {
 		if sourceType == "" {
 			sourceType = string(models.SourceTypeRSS)
 		}
+		// Plan 02 hard quarantine: short-form TikTok/Instagram accounts are
+		// never ingested as direct source suggestions.
+		if sourceType == "TIKTOK" || sourceType == "INSTAGRAM" {
+			skipped++
+			continue
+		}
 
 		row := models.SourceSuggestion{
-			TenantID:      tenantID,
-			ProfileID:     profileID,
-			Name:          strings.TrimSpace(cand.Name),
-			Type:          models.SourceType(sourceType),
-			FeedURL:       feedURL,
-			SiteURL:       cand.SiteURL,
-			ImageURL:      cand.ImageURL,
-			Language:      cand.Language,
-			CanonicalKey:  canonical,
-			Confidence:    cand.Confidence,
-			DiscoveredVia: strings.TrimSpace(cand.DiscoveredVia),
-			Category:      models.DefaultCategoryForType(models.SourceType(sourceType)),
-			Status:        models.SuggestionStatusPending,
+			TenantID:          tenantID,
+			ProfileID:         profileID,
+			Name:              strings.TrimSpace(cand.Name),
+			Type:              models.SourceType(sourceType),
+			FeedURL:           feedURL,
+			SiteURL:           cand.SiteURL,
+			ImageURL:          cand.ImageURL,
+			Language:          cand.Language,
+			CanonicalKey:      canonical,
+			Confidence:        cand.Confidence,
+			OutlierHitRate:    cand.OutlierHitRate,
+			BreakoutRatio:     cand.BreakoutRatio,
+			OutlierSampleSize: cand.OutlierSampleSize,
+			DiscoveredVia:     strings.TrimSpace(cand.DiscoveredVia),
+			Category:          models.DefaultCategoryForType(models.SourceType(sourceType)),
+			Status:            models.SuggestionStatusPending,
+		}
+		if cand.BridgeProvenance != nil {
+			if raw, err := json.Marshal(cand.BridgeProvenance); err == nil {
+				row.BridgeProvenance = datatypes.JSON(raw)
+			}
 		}
 		if cand.Health != nil {
 			if raw, err := json.Marshal(cand.Health); err == nil {
@@ -137,7 +155,8 @@ func InternalCreateSourceSuggestions(c *gin.Context) {
 			Columns: []clause.Column{{Name: "tenant_id"}, {Name: "profile_id"}, {Name: "canonical_key"}},
 			DoUpdates: clause.AssignmentColumns([]string{
 				"name", "type", "feed_url", "site_url", "image_url", "language",
-				"confidence", "relevance_score", "health", "sample_items", "discovered_via", "category", "updated_at",
+				"confidence", "relevance_score", "health", "sample_items", "discovered_via", "category",
+				"outlier_hit_rate", "breakout_ratio", "outlier_sample_size", "bridge_provenance", "updated_at",
 			}),
 		}).Create(&rows).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upsert suggestions"})

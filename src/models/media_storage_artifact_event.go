@@ -33,6 +33,7 @@ const (
 	StorageArtifactEventRecovered           = "recovered"
 	StorageArtifactEventRecoveryFailed      = "recovery_failed"
 	StorageArtifactEventMarkedUnrecoverable = "marked_unrecoverable"
+	StorageArtifactEventMissingDetected     = "missing_detected"
 
 	StorageArtifactEventStatusSuccess          = "success"
 	StorageArtifactEventStatusSkipped          = "skipped"

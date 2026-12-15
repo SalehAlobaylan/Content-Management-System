@@ -27,6 +27,11 @@ type Tuning struct {
 
 	DemotionDefaultFactor float64
 	DemotionHalfLife      time.Duration
+
+	// Plan 03 cold-start upstream outlier prior (exploration-only, decays to 0).
+	OutlierPriorWeight   float64
+	OutlierPriorK        float64
+	OutlierMinSampleSize int
 }
 
 // DefaultTuning returns the code defaults — the fallback when a tenant has no
@@ -43,6 +48,9 @@ func DefaultTuning() Tuning {
 		LegacyExposureViewFloor: legacyExposureViewFloor,
 		DemotionDefaultFactor:   demotionDefaultFactor,
 		DemotionHalfLife:        DemotionHalfLife(),
+		OutlierPriorWeight:      defaultOutlierPriorWeight,
+		OutlierPriorK:           defaultOutlierPriorK,
+		OutlierMinSampleSize:    defaultOutlierMinSampleSize,
 	}
 }
 
@@ -59,6 +67,12 @@ const (
 	tuningDemotionFactorMax = 0.95
 	tuningHalfLifeDaysMin   = 1
 	tuningHalfLifeDaysMax   = 90
+	tuningOutlierWeightMin  = 0.0
+	tuningOutlierWeightMax  = 0.50
+	tuningOutlierKMin       = 0.25
+	tuningOutlierKMax       = 10.0
+	tuningOutlierSampleMin  = 3
+	tuningOutlierSampleMax  = 50
 )
 
 // tuningFromModel maps a persisted config row into a Tuning (unsanitized).
@@ -73,6 +87,9 @@ func tuningFromModel(m models.MediaIntelligenceConfig) Tuning {
 		LegacyExposureViewFloor: m.LegacyExposureViewFloor,
 		DemotionDefaultFactor:   m.DemotionDefaultFactor,
 		DemotionHalfLife:        time.Duration(m.DemotionHalfLifeDays) * 24 * time.Hour,
+		OutlierPriorWeight:      m.OutlierPriorWeight,
+		OutlierPriorK:           m.OutlierPriorK,
+		OutlierMinSampleSize:    m.OutlierMinSampleSize,
 	}
 }
 
@@ -114,6 +131,25 @@ func sanitizeTuning(t Tuning) Tuning {
 	halfDays = clampInt(halfDays, tuningHalfLifeDaysMin, tuningHalfLifeDaysMax)
 	t.DemotionHalfLife = time.Duration(halfDays) * 24 * time.Hour
 
+	if t.OutlierPriorWeight < tuningOutlierWeightMin {
+		t.OutlierPriorWeight = tuningOutlierWeightMin
+	}
+	if t.OutlierPriorWeight > tuningOutlierWeightMax {
+		t.OutlierPriorWeight = tuningOutlierWeightMax
+	}
+	if t.OutlierPriorK <= 0 {
+		t.OutlierPriorK = defaultOutlierPriorK
+	} else if t.OutlierPriorK < tuningOutlierKMin {
+		t.OutlierPriorK = tuningOutlierKMin
+	} else if t.OutlierPriorK > tuningOutlierKMax {
+		t.OutlierPriorK = tuningOutlierKMax
+	}
+	if t.OutlierMinSampleSize <= 0 {
+		t.OutlierMinSampleSize = defaultOutlierMinSampleSize
+	} else {
+		t.OutlierMinSampleSize = clampInt(t.OutlierMinSampleSize, tuningOutlierSampleMin, tuningOutlierSampleMax)
+	}
+
 	return t
 }
 
@@ -130,6 +166,9 @@ func SanitizeConfig(m models.MediaIntelligenceConfig) models.MediaIntelligenceCo
 	m.LegacyExposureViewFloor = t.LegacyExposureViewFloor
 	m.DemotionDefaultFactor = t.DemotionDefaultFactor
 	m.DemotionHalfLifeDays = int(t.DemotionHalfLife.Hours() / 24)
+	m.OutlierPriorWeight = t.OutlierPriorWeight
+	m.OutlierPriorK = t.OutlierPriorK
+	m.OutlierMinSampleSize = t.OutlierMinSampleSize
 	return m
 }
 

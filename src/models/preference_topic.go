@@ -62,6 +62,7 @@ type TopicProposal struct {
 	SuggestedLabelAR  string         `gorm:"type:text" json:"suggested_label_ar,omitempty"`
 	SuggestedLabelEN  string         `gorm:"type:text" json:"suggested_label_en,omitempty"`
 	SuggestedCategory string         `gorm:"type:text" json:"suggested_category,omitempty"`
+	Origin            string         `gorm:"type:varchar(32);not null;default:'corpus_tags'" json:"origin"`
 	Evidence          datatypes.JSON `gorm:"type:jsonb" json:"evidence,omitempty"`
 	Status            string         `gorm:"type:text;not null;default:'pending';index:idx_topic_proposals_status" json:"status"`
 	MergedInto        *uuid.UUID     `gorm:"type:uuid" json:"merged_into,omitempty"`

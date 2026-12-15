@@ -192,6 +192,27 @@ func (store *InvestigationStore) Begin(ctx context.Context, investigationID uint
 // PersistPacket writes the complete CMS packet and its evidence before a
 // response can be emitted. Packet validation prevents a foreign tenant or an
 // orphan evidence ID from becoming durable history.
+func (store *InvestigationStore) RecordHydration(ctx context.Context, investigationID uint, tenantID string, claimToken uuid.UUID, result HydrationResult) error {
+	if store == nil || store.db == nil {
+		return nil
+	}
+	keys := result.SelectedKeys
+	if keys == nil {
+		keys = []string{}
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	tokenEst := result.PacketTokenEstimate
+	return store.db.WithContext(ctx).Model(&models.OperatorInvestigation{}).
+		Where("id=? AND tenant_id=? AND claim_token=?", investigationID, tenantID, claimToken).
+		Updates(map[string]any{
+			"selected_collectors":   datatypes.JSON(raw),
+			"packet_token_estimate": tokenEst,
+		}).Error
+}
+
 func (store *InvestigationStore) PersistPacket(ctx context.Context, investigationID uint, claimToken uuid.UUID, packet DecisionPacket) error {
 	if err := packet.Validate(); err != nil {
 		return err

@@ -29,6 +29,11 @@ type MediaIntelligenceConfig struct {
 	DemotionDefaultFactor float64 `gorm:"type:double precision;default:0.5" json:"demotion_default_factor"`
 	DemotionHalfLifeDays  int     `gorm:"type:integer;default:14" json:"demotion_half_life_days"`
 
+	// Plan 03 cold-start upstream outlier prior (exploration-only, decays to 0).
+	OutlierPriorWeight   float64 `gorm:"type:double precision;not null;default:0.0" json:"outlier_prior_weight"`
+	OutlierPriorK        float64 `gorm:"type:double precision;not null;default:1.5" json:"outlier_prior_k"`
+	OutlierMinSampleSize int     `gorm:"type:integer;not null;default:5" json:"outlier_min_sample_size"`
+
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
 }
@@ -51,5 +56,8 @@ func DefaultMediaIntelligenceConfig(tenantID string) MediaIntelligenceConfig {
 		LegacyExposureViewFloor: 25,
 		DemotionDefaultFactor:   0.5,
 		DemotionHalfLifeDays:    14,
+		OutlierPriorWeight:      0.0,
+		OutlierPriorK:           1.5,
+		OutlierMinSampleSize:    5,
 	}
 }

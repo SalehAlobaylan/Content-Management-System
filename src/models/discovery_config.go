@@ -41,13 +41,22 @@ type DiscoveryConfig struct {
 	PodcastDiscoveryEnabled bool `gorm:"default:false" json:"podcast_discovery_enabled"`
 	YouTubeRelatedEnabled   bool `gorm:"column:youtube_related_enabled;default:false" json:"youtube_related_enabled"`
 	AppleRelatedEnabled     bool `gorm:"default:false" json:"apple_related_enabled"`
+	// Plan 02 multi-platform discovery contributors (all default off).
+	RedditDiscoveryEnabled  bool `gorm:"default:false" json:"reddit_discovery_enabled"`
+	SpotifyDiscoveryEnabled bool `gorm:"default:false" json:"spotify_discovery_enabled"`
+	ShortFormBridgeEnabled  bool `gorm:"default:false" json:"short_form_bridge_enabled"`
 	// Storage guard: how many of the most-recent episodes/videos to pull when a
 	// media source is approved. Caps `max_results` on the new source so a podcast
 	// with a deep back-catalog doesn't flood ingestion/S3 on first fetch; ongoing
 	// fetches still pick up new items. 0 = no cap (pull everything — discouraged).
-	MediaInitialMaxEpisodes int     `gorm:"type:integer;default:5" json:"media_initial_max_episodes"`
-	GraphBuildIntervalHours int     `gorm:"type:integer;default:24" json:"graph_build_interval_hours"`
-	PromotionThreshold      float64 `gorm:"type:double precision;default:0.30" json:"promotion_threshold"`
+	MediaInitialMaxEpisodes      int     `gorm:"type:integer;default:5" json:"media_initial_max_episodes"`
+	MediaInitialBackfillStrategy string  `gorm:"type:varchar(24);default:'newest_only'" json:"media_initial_backfill_strategy"`
+	MediaInitialNewestCount      int     `gorm:"type:integer;default:2" json:"media_initial_newest_count"`
+	MediaInitialOutlierCount     int     `gorm:"type:integer;default:3" json:"media_initial_outlier_count"`
+	OutlierMinSampleSize         int     `gorm:"type:integer;default:5" json:"outlier_min_sample_size"`
+	OutlierMinMultiplier         float64 `gorm:"type:double precision;default:2.0" json:"outlier_min_multiplier"`
+	GraphBuildIntervalHours      int     `gorm:"type:integer;default:24" json:"graph_build_interval_hours"`
+	PromotionThreshold           float64 `gorm:"type:double precision;default:0.30" json:"promotion_threshold"`
 	// Composite-score signal weights (sum ≈ 1.0).
 	WeightCitation   float64 `gorm:"type:double precision;default:0.20" json:"weight_citation"`
 	WeightCocitation float64 `gorm:"type:double precision;default:0.20" json:"weight_cocitation"`
@@ -55,6 +64,7 @@ type DiscoveryConfig struct {
 	WeightRelevance  float64 `gorm:"type:double precision;default:0.25" json:"weight_relevance"`
 	WeightHealth     float64 `gorm:"type:double precision;default:0.10" json:"weight_health"`
 	WeightNovelty    float64 `gorm:"type:double precision;default:0.05" json:"weight_novelty"`
+	WeightOutlier    float64 `gorm:"type:double precision;default:0.0" json:"weight_outlier"`
 
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
@@ -84,16 +94,25 @@ func DefaultDiscoveryConfig(tenantID string) DiscoveryConfig {
 		TwitterRecommendEnabled:  false,
 		YouTubeDiscoveryEnabled:  false,
 		PodcastDiscoveryEnabled:  false,
-		YouTubeRelatedEnabled:    false,
-		AppleRelatedEnabled:      false,
-		MediaInitialMaxEpisodes:  5,
-		GraphBuildIntervalHours:  24,
-		PromotionThreshold:       0.30,
-		WeightCitation:           0.20,
-		WeightCocitation:         0.20,
-		WeightAuthority:          0.20,
-		WeightRelevance:          0.25,
-		WeightHealth:             0.10,
-		WeightNovelty:            0.05,
+		YouTubeRelatedEnabled:        false,
+		AppleRelatedEnabled:          false,
+		RedditDiscoveryEnabled:       false,
+		SpotifyDiscoveryEnabled:      false,
+		ShortFormBridgeEnabled:       false,
+		MediaInitialMaxEpisodes:      5,
+		MediaInitialBackfillStrategy: "newest_only",
+		MediaInitialNewestCount:      2,
+		MediaInitialOutlierCount:     3,
+		OutlierMinSampleSize:         5,
+		OutlierMinMultiplier:         2.0,
+		GraphBuildIntervalHours:      24,
+		PromotionThreshold:           0.30,
+		WeightCitation:               0.20,
+		WeightCocitation:             0.20,
+		WeightAuthority:              0.20,
+		WeightRelevance:              0.25,
+		WeightHealth:                 0.10,
+		WeightNovelty:                0.05,
+		WeightOutlier:                0.0,
 	}
 }

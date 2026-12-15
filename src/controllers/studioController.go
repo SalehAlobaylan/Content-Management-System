@@ -60,6 +60,18 @@ type sponsorSegment struct {
 	Category string  `json:"category"`
 }
 
+type studioUpstreamSignalDTO struct {
+	ComparableFormat   string   `json:"comparable_format"`
+	SampleSize         int      `json:"sample_size"`
+	ChannelMedianViews *int64   `json:"channel_median_views,omitempty"`
+	ItemViews          *int64   `json:"item_views,omitempty"`
+	ChannelSubscribers *int64   `json:"channel_subscribers,omitempty"`
+	OutlierMultiplier  *float64 `json:"outlier_multiplier,omitempty"`
+	BreakoutRatio      *float64 `json:"breakout_ratio,omitempty"`
+	PrescreenStatus    string   `json:"prescreen_status"`
+	PrescreenReason    *string  `json:"prescreen_reason,omitempty"`
+}
+
 type studioContentDTO struct {
 	ID            string  `json:"id"`
 	Type          string  `json:"type"`
@@ -72,8 +84,9 @@ type studioContentDTO struct {
 	StorageTier   *string `json:"storage_tier,omitempty"`
 	CaptionState  *string `json:"caption_state,omitempty"`
 	// Download-time engagement signals (from content_item.metadata).
-	Heatmap         []heatmapPoint   `json:"heatmap,omitempty"`
-	SponsorSegments []sponsorSegment `json:"sponsor_segments,omitempty"`
+	Heatmap         []heatmapPoint           `json:"heatmap,omitempty"`
+	SponsorSegments []sponsorSegment         `json:"sponsor_segments,omitempty"`
+	UpstreamSignal  *studioUpstreamSignalDTO `json:"upstream_signal,omitempty"`
 }
 
 type studioTranscriptDTO struct {
@@ -102,8 +115,14 @@ type studioChapterDTO struct {
 	StandaloneScore      *float64 `json:"standalone_score,omitempty"`
 	ContainsSponsorIntro bool     `json:"contains_sponsor_intro,omitempty"`
 	NeedsReviewReason    *string  `json:"needs_review_reason,omitempty"`
-	DurationBucket       *string  `json:"duration_bucket,omitempty"`
-	ChildContentItemID   *string  `json:"child_content_item_id,omitempty"`
+	DurationBucket       *string         `json:"duration_bucket,omitempty"`
+	ChildContentItemID   *string         `json:"child_content_item_id,omitempty"`
+	HookScore            *float64        `json:"hook_score,omitempty"`
+	HookType             *string         `json:"hook_type,omitempty"`
+	HookPayoffSec        *int            `json:"hook_payoff_sec,omitempty"`
+	CommentAnchorCount   int             `json:"comment_anchor_count,omitempty"`
+	CommentAnchors       json.RawMessage `json:"comment_anchors,omitempty"`
+	HookAuditVersion     *string         `json:"hook_audit_version,omitempty"`
 }
 
 type studioResponse struct {
@@ -311,6 +330,20 @@ func GetStudio(c *gin.Context) {
 		mapped := mapTranscriptionJob(*job)
 		resp.LatestTranscriptionJob = &mapped
 	}
+	var upstreamSig models.MediaUpstreamSignal
+	if err := db.Where("tenant_id = ? AND content_item_id = ?", principal.TenantID, item.PublicID).First(&upstreamSig).Error; err == nil {
+		resp.Content.UpstreamSignal = &studioUpstreamSignalDTO{
+			ComparableFormat:   upstreamSig.ComparableFormat,
+			SampleSize:         upstreamSig.SampleSize,
+			ChannelMedianViews: upstreamSig.ChannelMedianViews,
+			ItemViews:          upstreamSig.ItemViews,
+			ChannelSubscribers: upstreamSig.ChannelSubscribers,
+			OutlierMultiplier:  upstreamSig.OutlierMultiplier,
+			BreakoutRatio:      upstreamSig.BreakoutRatio,
+			PrescreenStatus:    upstreamSig.PrescreenStatus,
+			PrescreenReason:    upstreamSig.PrescreenReason,
+		}
+	}
 	resp.TranscriptAudit = studioAuditSummary(db, principal.TenantID, item.PublicID.String())
 
 	c.JSON(http.StatusOK, utils.ResponseMessage{
@@ -409,6 +442,12 @@ func chaptersToDTO(chapters []models.Chapter, durMs int) []studioChapterDTO {
 			ContainsSponsorIntro: ch.ContainsSponsorIntro,
 			NeedsReviewReason:    ch.NeedsReviewReason,
 			DurationBucket:       ch.DurationBucket,
+			HookScore:            ch.HookScore,
+			HookType:             ch.HookType,
+			HookPayoffSec:        ch.HookPayoffSec,
+			CommentAnchorCount:   ch.CommentAnchorCount,
+			CommentAnchors:       json.RawMessage(ch.CommentAnchors),
+			HookAuditVersion:     ch.HookAuditVersion,
 		})
 		if ch.EndMs != nil {
 			out[len(out)-1].EndMs = *ch.EndMs
@@ -524,6 +563,9 @@ func GenerateChapters(c *gin.Context) {
 			StandaloneScore:      gc.StandaloneScore,
 			ContainsSponsorIntro: gc.ContainsSponsorOrIntro,
 			NeedsReviewReason:    gc.NeedsReviewReason,
+			HookScore:            gc.HookScore,
+			HookType:             gc.HookType,
+			HookPayoffSec:        gc.HookPayoffSec,
 		})
 	}
 	sort.Slice(preview, func(i, j int) bool { return preview[i].StartMs < preview[j].StartMs })
@@ -555,8 +597,14 @@ type saveChaptersRequest struct {
 		ContextLabel         *string  `json:"context_label"`
 		BoundaryReason       *string  `json:"boundary_reason"`
 		StandaloneScore      *float64 `json:"standalone_score"`
-		ContainsSponsorIntro bool     `json:"contains_sponsor_intro"`
-		NeedsReviewReason    *string  `json:"needs_review_reason"`
+		ContainsSponsorIntro bool            `json:"contains_sponsor_intro"`
+		NeedsReviewReason    *string         `json:"needs_review_reason"`
+		HookScore            *float64        `json:"hook_score"`
+		HookType             *string         `json:"hook_type"`
+		HookPayoffSec        *int            `json:"hook_payoff_sec"`
+		CommentAnchorCount   int             `json:"comment_anchor_count"`
+		CommentAnchors       json.RawMessage `json:"comment_anchors"`
+		HookAuditVersion     *string         `json:"hook_audit_version"`
 	} `json:"chapters"`
 }
 
@@ -628,6 +676,12 @@ func SaveChapters(c *gin.Context) {
 			StandaloneScore:      ch.StandaloneScore,
 			ContainsSponsorIntro: ch.ContainsSponsorIntro,
 			NeedsReviewReason:    ch.NeedsReviewReason,
+			HookScore:            ch.HookScore,
+			HookType:             ch.HookType,
+			HookPayoffSec:        ch.HookPayoffSec,
+			CommentAnchorCount:   ch.CommentAnchorCount,
+			CommentAnchors:       datatypes.JSON(ch.CommentAnchors),
+			HookAuditVersion:     ch.HookAuditVersion,
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].StartMs < rows[j].StartMs })

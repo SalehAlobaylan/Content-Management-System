@@ -86,10 +86,12 @@ type OperatorInvestigation struct {
 	ThreadID          *uint          `json:"-"`
 	ActorID           string         `json:"actor_id"`
 	State             string         `json:"state"`
-	VisibleContext    datatypes.JSON `gorm:"type:jsonb" json:"visible_context"`
-	Request           datatypes.JSON `gorm:"type:jsonb" json:"-"`
-	PacketFingerprint string         `json:"packet_fingerprint,omitempty"`
-	ClaimToken        *uuid.UUID     `gorm:"type:uuid" json:"-"`
+	VisibleContext      datatypes.JSON `gorm:"type:jsonb" json:"visible_context"`
+	Request             datatypes.JSON `gorm:"type:jsonb" json:"-"`
+	PacketFingerprint   string         `json:"packet_fingerprint,omitempty"`
+	SelectedCollectors  datatypes.JSON `gorm:"type:jsonb;not null;default:'[]'" json:"selected_collectors,omitempty"`
+	PacketTokenEstimate *int           `json:"packet_token_estimate,omitempty"`
+	ClaimToken          *uuid.UUID     `gorm:"type:uuid" json:"-"`
 	ClaimExpiresAt    *time.Time     `json:"claim_expires_at,omitempty"`
 	Locale            string         `json:"locale"`
 	StartedAt         time.Time      `json:"started_at"`

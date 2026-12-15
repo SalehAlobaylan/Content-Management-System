@@ -67,6 +67,30 @@ func TestClassifyStorageHealth(t *testing.T) {
 			aggregationError: "aggregation unavailable",
 			want:             "degraded",
 		},
+		{
+			name: "degraded when live bucket is empty while DB tracks bytes",
+			proof: storageProofMetrics{
+				UsedBytes:              0,
+				DBTrackedBytes:         50_000_000,
+				MissingTrackedGapBytes: 50_000_000,
+				QuotaBytes:             5_000_000_000,
+				UtilizationPct:         0,
+				ColdEnabled:            false,
+			},
+			want: "degraded",
+		},
+		{
+			name: "watch when quarantined missing items exist after drift resolved",
+			proof: storageProofMetrics{
+				UsedBytes:      0,
+				DBTrackedBytes: 0,
+				QuotaBytes:     5_000_000_000,
+				UtilizationPct: 0,
+				MissingCount:   4,
+				ColdEnabled:    false,
+			},
+			want: "watch",
+		},
 	}
 
 	for _, tt := range tests {
@@ -181,4 +205,61 @@ func TestStorageRecommendationsFlagUntrackedBucketGap(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected untracked bucket gap recommendation, got %#v", recs)
+}
+
+func TestStorageRecommendationsFlagMissingBucketObjectsAndArtifacts(t *testing.T) {
+	driftRecs := storageRecommendationsFor(models.StoragePolicy{
+		ArchiveAction: "re_encode",
+	}, storageProofMetrics{
+		UsedBytes:              0,
+		DBTrackedBytes:         120_000_000,
+		MissingTrackedGapBytes: 120_000_000,
+		QuotaBytes:             5_000_000_000,
+	}, "degraded")
+
+	foundDrift := false
+	for _, rec := range driftRecs {
+		if rec.Key == "missing_bucket_objects" && rec.Action == "run_reconcile" && rec.EstimatedBytes == 120_000_000 {
+			foundDrift = true
+			break
+		}
+	}
+	if !foundDrift {
+		t.Fatalf("expected missing_bucket_objects recommendation, got %#v", driftRecs)
+	}
+
+	quarantinedRecs := storageRecommendationsFor(models.StoragePolicy{
+		ArchiveAction: "re_encode",
+	}, storageProofMetrics{
+		UsedBytes:      0,
+		DBTrackedBytes: 0,
+		MissingCount:   3,
+		QuotaBytes:     5_000_000_000,
+	}, "watch")
+
+	foundMissing := false
+	for _, rec := range quarantinedRecs {
+		if rec.Key == "missing_artifacts" {
+			foundMissing = true
+			break
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("expected missing_artifacts recommendation, got %#v", quarantinedRecs)
+	}
+}
+
+func TestStorageCandidateQueryExcludesMissingStateAcrossActions(t *testing.T) {
+	db, _ := newMockGorm(t)
+	stmt := buildCandidateQuery(db.Session(&gorm.Session{DryRun: true}), candidateFilter{
+		tenantID:      "default",
+		minAgeDays:    14,
+		maxViewCount:  5,
+		archiveAction: "move_to_cold",
+	}).Find(&[]models.ContentItem{}).Statement
+
+	sql := stmt.SQL.String()
+	if !strings.Contains(sql, "storage_state NOT IN") {
+		t.Fatalf("expected storage candidate query to exclude unavailable storage_state for non-reencode actions, got %s", sql)
+	}
 }

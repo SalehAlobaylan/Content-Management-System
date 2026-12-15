@@ -99,6 +99,11 @@ const (
 	refreshEngagementDelta = 5  // event-nudge: like+share+comment moved this much
 	refreshLoopInterval    = 10 * time.Minute
 	demotionHalfLifeDays   = 14 // rank_down decay half-life (slice 4 consumes this)
+
+	// Plan 03 cold-start upstream outlier prior defaults (neutral by default).
+	defaultOutlierPriorWeight   = 0.0
+	defaultOutlierPriorK        = 1.5
+	defaultOutlierMinSampleSize = 5
 )
 
 // Storage-eligibility thresholds (grilling Q3): storage may treat an item as
@@ -119,6 +124,7 @@ type Breakdown struct {
 	Velocity         float64 `json:"velocity"`
 	SuitabilityAdj   float64 `json:"suitability_adj"`
 	CostPenalty      float64 `json:"cost_penalty"`
+	OutlierPriorLift float64 `json:"outlier_prior_lift,omitempty"`
 	ExposureMeasured bool    `json:"exposure_measured"` // false = legacy raw-count regime (pre-telemetry)
 }
 

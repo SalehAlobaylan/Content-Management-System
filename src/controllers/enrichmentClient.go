@@ -631,6 +631,9 @@ type generatedChapter struct {
 	StandaloneScore        *float64 `json:"standalone_score"`
 	ContainsSponsorOrIntro bool     `json:"contains_sponsor_or_intro"`
 	NeedsReviewReason      *string  `json:"needs_review_reason"`
+	HookScore              *float64 `json:"hook_score"`
+	HookType               *string  `json:"hook_type"`
+	HookPayoffSec          *int     `json:"hook_payoff_sec"`
 }
 
 type chaptersGenerateResult struct {

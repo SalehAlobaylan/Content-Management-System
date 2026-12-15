@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"content-management-system/src/models"
+	"content-management-system/src/operator/collectors"
 )
 
 type ReasonRequest struct {
@@ -27,8 +28,10 @@ type ReasonRequest struct {
 	Packet                      DecisionPacket   `json:"packet"`
 	AdvertisedRecommendationIDs []string         `json:"advertised_recommendation_ids"`
 	AdvertisedActions           []AdvertisedTool `json:"advertised_actions"`
-	DataCategories              []string         `json:"data_categories"`
-	CredentialRedactionCount    int              `json:"credential_redaction_count"`
+	DataCategories              []string                           `json:"data_categories"`
+	CredentialRedactionCount    int                                `json:"credential_redaction_count"`
+	SelectedCollectors          []string                           `json:"selected_collectors,omitempty"`
+	AdapterProvenance           *collectors.AdapterProvenanceReport `json:"adapter_provenance,omitempty"`
 }
 
 type AdvertisedTool struct {

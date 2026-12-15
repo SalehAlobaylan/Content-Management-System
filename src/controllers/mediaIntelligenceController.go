@@ -59,6 +59,10 @@ type mediaIntelligenceConfigPatch struct {
 
 	DemotionDefaultFactor *float64 `json:"demotion_default_factor"`
 	DemotionHalfLifeDays  *int     `json:"demotion_half_life_days"`
+
+	OutlierPriorWeight   *float64 `json:"outlier_prior_weight"`
+	OutlierPriorK        *float64 `json:"outlier_prior_k"`
+	OutlierMinSampleSize *int     `json:"outlier_min_sample_size"`
 }
 
 // GetMediaIntelligenceConfig handles GET /admin/media/intelligence/config —
@@ -115,7 +119,9 @@ func UpdateMediaIntelligenceConfig(c *gin.Context) {
 		DoUpdates: clause.AssignmentColumns([]string{
 			"engagement_weight", "completion_weight", "quality_weight", "velocity_weight",
 			"exploration_slice_every", "explore_impression_target", "legacy_exposure_view_floor",
-			"demotion_default_factor", "demotion_half_life_days", "updated_at",
+			"demotion_default_factor", "demotion_half_life_days",
+			"outlier_prior_weight", "outlier_prior_k", "outlier_min_sample_size",
+			"updated_at",
 		}),
 	}).Create(&cfg).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, authErrorResponse{Message: "Failed to save config", Code: "SAVE_FAILED"})
@@ -163,6 +169,15 @@ func applyMediaIntelligenceConfigPatch(cfg models.MediaIntelligenceConfig, patch
 	}
 	if patch.DemotionHalfLifeDays != nil {
 		cfg.DemotionHalfLifeDays = *patch.DemotionHalfLifeDays
+	}
+	if patch.OutlierPriorWeight != nil {
+		cfg.OutlierPriorWeight = *patch.OutlierPriorWeight
+	}
+	if patch.OutlierPriorK != nil {
+		cfg.OutlierPriorK = *patch.OutlierPriorK
+	}
+	if patch.OutlierMinSampleSize != nil {
+		cfg.OutlierMinSampleSize = *patch.OutlierMinSampleSize
 	}
 	return cfg
 }

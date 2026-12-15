@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"content-management-system/src/feedstate"
 	"content-management-system/src/models"
 	"encoding/json"
 	"errors"
@@ -196,6 +197,16 @@ func createStorageArtifactEvent(db *gorm.DB, in storageArtifactEventInput) (*mod
 	}
 	if len(updates) > 0 {
 		_ = db.Model(&models.ContentItem{}).Where("public_id = ?", in.ContentItemID).Updates(updates).Error
+		switch strings.TrimSpace(in.StorageState) {
+		case models.StorageStateMissing,
+			models.StorageStateRecoverableDeleted,
+			models.StorageStateRecoveryPending,
+			models.StorageStateUnrecoverable:
+			var updatedItem models.ContentItem
+			if err := db.Where("public_id = ?", in.ContentItemID).First(&updatedItem).Error; err == nil {
+				_ = feedstate.SyncMediaMembership(db, updatedItem)
+			}
+		}
 	}
 	return &event, nil
 }
