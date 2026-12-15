@@ -24,8 +24,9 @@ RUN apk --no-cache add ca-certificates tzdata
 
 WORKDIR /app
 
-# Copy binary from builder
+# Copy binary and canonical SQL migrations from builder
 COPY --from=builder /app/server .
+COPY --from=builder /app/migrations ./migrations
 
 # Create non-root user for security
 RUN adduser -D -g '' appuser
