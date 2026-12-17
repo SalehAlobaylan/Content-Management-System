@@ -30,6 +30,12 @@ type ContentSource struct {
 	// MediaAcquisitionMode overrides the tenant default for this source. NULL
 	// means inherit; discovery still persists metadata in either mode.
 	MediaAcquisitionMode *string `gorm:"type:varchar(16)" json:"media_acquisition_mode,omitempty"`
+	// NormalizationMode is required for TIKTOK/INSTAGRAM sources and governs
+	// how the smart intake router normalizes posts into News/Pods units.
+	NormalizationMode *string `gorm:"type:varchar(32)" json:"normalization_mode,omitempty"`
+	// IsVerifiedOfficial marks verified official ministry, regulator, or
+	// institutional accounts whose DISPATCH items share editorial lead priority 0.
+	IsVerifiedOfficial bool `gorm:"not null;default:false" json:"is_verified_official"`
 
 	// Status
 	IsActive             bool       `gorm:"default:true" json:"is_active"`

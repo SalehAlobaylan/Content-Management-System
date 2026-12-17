@@ -36,6 +36,7 @@ const (
 	DecisionTaskCommentModeration      = "comment_moderation_v1"
 	DecisionTaskRedundancyPair         = "redundancy_pair_v1"
 	DecisionTaskCommentIntent          = "comment_intent_v1"
+	DecisionTaskShortFormIntakeRoute   = "short_form_intake_route_v1"
 )
 
 // DecisionRegisteredTasks is the canonical closed list of allowed Wahb decision tasks.
@@ -47,6 +48,7 @@ var DecisionRegisteredTasks = []string{
 	DecisionTaskCommentModeration,
 	DecisionTaskRedundancyPair,
 	DecisionTaskCommentIntent,
+	DecisionTaskShortFormIntakeRoute,
 }
 
 func IsRegisteredDecisionTask(taskKey string) bool {

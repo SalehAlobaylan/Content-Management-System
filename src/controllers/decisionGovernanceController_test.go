@@ -90,8 +90,8 @@ func TestDecisionGovernancePromotionGateAndDegradationAlert(t *testing.T) {
 }
 
 func TestDecisionGovernanceClosedRegistryAndInternalPolicies(t *testing.T) {
-	if len(models.DecisionRegisteredTasks) != 7 {
-		t.Fatalf("expected 7 closed decision tasks, got %d", len(models.DecisionRegisteredTasks))
+	if len(models.DecisionRegisteredTasks) != 8 {
+		t.Fatalf("expected 8 closed decision tasks, got %d", len(models.DecisionRegisteredTasks))
 	}
 	if models.IsRegisteredDecisionTask("arbitrary_open_prompt") {
 		t.Fatalf("unregistered task key must be rejected")

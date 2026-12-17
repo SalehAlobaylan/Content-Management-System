@@ -24,20 +24,36 @@ var (
 	socialPIIEmailRe  = regexp.MustCompile(`(?i)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}`)
 	socialPIIHandleRe = regexp.MustCompile(`(?:^|[\s(])(?:@[A-Za-z0-9_\p{Arabic}.-]{2,}|u/[A-Za-z0-9_-]{2,})`)
 	socialPIIURLRe    = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
-	socialPIIPhoneRe  = regexp.MustCompile(`(?:\+\d{1,3}[\s-]?)?(?:05\d{8}|\d{3}[\s-]?\d{3}[\s-]?\d{3,4})`)
+	socialPIIPhoneRe  = regexp.MustCompile(`(?:\+\d{1,3}[\s-]?)?(?:0?5\d(?:[\s-]?\d){7}|\d{3}[\s-]?\d{3}[\s-]?\d{3,4})`)
 	slugCleanRe       = regexp.MustCompile(`[^a-z0-9\p{Arabic}]+`)
 )
 
+// normalizeArabicIndicDigits maps Arabic-Indic (٠-٩) and Extended
+// Arabic-Indic (۰-۹) digits to ASCII 0-9 for PII phone matching.
+func normalizeArabicIndicDigits(text string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\u0660' && r <= '\u0669':
+			return '0' + (r - '\u0660')
+		case r >= '\u06F0' && r <= '\u06F9':
+			return '0' + (r - '\u06F0')
+		default:
+			return r
+		}
+	}, text)
+}
+
 // ContainsRawPII detects raw @handles, u/usernames, emails, URLs, or phone
-// numbers so CMS never persists PII inside social_demand_signals.
+// numbers (including Arabic-Indic numerals) so CMS never persists PII.
 func ContainsRawPII(text string) bool {
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
+	normalized := normalizeArabicIndicDigits(text)
 	return socialPIIEmailRe.MatchString(text) ||
 		socialPIIHandleRe.MatchString(text) ||
 		socialPIIURLRe.MatchString(text) ||
-		socialPIIPhoneRe.MatchString(text)
+		socialPIIPhoneRe.MatchString(normalized)
 }
 
 func normalizeTrendingKey(s string) string {

@@ -69,6 +69,8 @@ type contentSourceResponse struct {
 	APIConfig                    json.RawMessage          `json:"api_config,omitempty"`
 	MediaAcquisitionMode         *string                  `json:"media_acquisition_mode,omitempty"`
 	ResolvedMediaAcquisitionMode string                   `json:"resolved_media_acquisition_mode"`
+	NormalizationMode            *string                  `json:"normalization_mode,omitempty"`
+	IsVerifiedOfficial           bool                     `json:"is_verified_official"`
 	IsActive                     bool                     `json:"is_active"`
 	FetchIntervalMinutes         int                      `json:"fetch_interval_minutes"`
 	LastFetchedAt                *string                  `json:"last_fetched_at,omitempty"`
@@ -97,6 +99,8 @@ type createContentSourceRequest struct {
 	ImageURL             *string                `json:"image_url,omitempty"`
 	APIConfig            map[string]interface{} `json:"api_config,omitempty"`
 	MediaAcquisitionMode *string                `json:"media_acquisition_mode,omitempty"`
+	NormalizationMode    *string                `json:"normalization_mode,omitempty"`
+	IsVerifiedOfficial   *bool                  `json:"is_verified_official,omitempty"`
 	IsActive             *bool                  `json:"is_active,omitempty"`
 	FetchIntervalMinutes *int                   `json:"fetch_interval_minutes,omitempty"`
 	Metadata             map[string]interface{} `json:"metadata,omitempty"`
@@ -110,6 +114,8 @@ type updateContentSourceRequest struct {
 	ImageURL             *string                `json:"image_url,omitempty"`
 	APIConfig            map[string]interface{} `json:"api_config,omitempty"`
 	MediaAcquisitionMode *string                `json:"media_acquisition_mode,omitempty"`
+	NormalizationMode    *string                `json:"normalization_mode,omitempty"`
+	IsVerifiedOfficial   *bool                  `json:"is_verified_official,omitempty"`
 	IsActive             *bool                  `json:"is_active,omitempty"`
 	FetchIntervalMinutes *int                   `json:"fetch_interval_minutes,omitempty"`
 	Metadata             map[string]interface{} `json:"metadata,omitempty"`
@@ -758,6 +764,14 @@ func CreateContentSource(c *gin.Context) {
 	}
 
 	resolvedType := models.SourceType(strings.ToUpper(sourceType))
+	normMode, err := resolveSourceNormalizationMode(resolvedType, req.NormalizationMode)
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, authErrorResponse{
+			Message: err.Error(),
+			Code:    "INVALID_NORMALIZATION_MODE",
+		})
+		return
+	}
 	category := models.DefaultCategoryForType(resolvedType)
 	if req.Category != nil && strings.TrimSpace(*req.Category) != "" {
 		category = strings.ToLower(strings.TrimSpace(*req.Category))
@@ -772,6 +786,8 @@ func CreateContentSource(c *gin.Context) {
 		ImageURL:             sourceImageURL(req.ImageURL, req.FeedURL),
 		APIConfig:            apiConfig,
 		MediaAcquisitionMode: parseMediaAcquisitionOverride(req.MediaAcquisitionMode),
+		NormalizationMode:    normMode,
+		IsVerifiedOfficial:   req.IsVerifiedOfficial != nil && *req.IsVerifiedOfficial,
 		IsActive:             isActive,
 		FetchIntervalMinutes: fetchInterval,
 		Metadata:             metadata,
@@ -791,6 +807,14 @@ func CreateContentSource(c *gin.Context) {
 			Code:    "CREATE_FAILED",
 		})
 		return
+	}
+
+	if source.IsVerifiedOfficial {
+		writeSourceAdminAudit(db, principal, "source.verified_official.set", source.PublicID.String(), map[string]interface{}{
+			"source_name":          source.Name,
+			"source_type":          string(source.Type),
+			"is_verified_official": true,
+		})
 	}
 
 	c.JSON(http.StatusCreated, mapContentSourceResponse(db, source))
@@ -884,6 +908,15 @@ func BulkCreateContentSources(c *gin.Context) {
 		}
 
 		bulkType := models.SourceType(strings.ToUpper(sourceType))
+		bulkNormMode, err := resolveSourceNormalizationMode(bulkType, sourceReq.NormalizationMode)
+		if err != nil {
+			failed = append(failed, bulkCreateFailure{
+				Index:   index,
+				Name:    name,
+				Message: err.Error(),
+			})
+			continue
+		}
 		bulkCategory := models.DefaultCategoryForType(bulkType)
 		if sourceReq.Category != nil && strings.TrimSpace(*sourceReq.Category) != "" {
 			bulkCategory = strings.ToLower(strings.TrimSpace(*sourceReq.Category))
@@ -898,6 +931,8 @@ func BulkCreateContentSources(c *gin.Context) {
 			ImageURL:             sourceImageURL(sourceReq.ImageURL, sourceReq.FeedURL),
 			APIConfig:            apiConfig,
 			MediaAcquisitionMode: parseMediaAcquisitionOverride(sourceReq.MediaAcquisitionMode),
+			NormalizationMode:    bulkNormMode,
+			IsVerifiedOfficial:   sourceReq.IsVerifiedOfficial != nil && *sourceReq.IsVerifiedOfficial,
 			IsActive:             isActive,
 			FetchIntervalMinutes: fetchInterval,
 			Metadata:             metadata,
@@ -923,6 +958,15 @@ func BulkCreateContentSources(c *gin.Context) {
 				Message: "Failed to create source",
 			})
 			continue
+		}
+
+		if source.IsVerifiedOfficial {
+			writeSourceAdminAudit(db, principal, "source.verified_official.set", source.PublicID.String(), map[string]interface{}{
+				"source_name":          source.Name,
+				"source_type":          string(source.Type),
+				"is_verified_official": true,
+				"bulk":                 true,
+			})
 		}
 
 		created = append(created, mapContentSourceResponse(db, source))
@@ -972,9 +1016,10 @@ func UpdateContentSource(c *gin.Context) {
 		return
 	}
 	originalConfigVersion := source.SourceConfigVersion
+	previousVerifiedOfficial := source.IsVerifiedOfficial
 	// A direct News activation uses the same reviewed owner and durable receipt
 	// as the bulk surface; unrelated editor fields keep their existing path.
-	if source.Category == models.SourceCategoryNews && req.IsActive != nil && req.Name == nil && req.Type == nil && req.Category == nil && req.FeedURL == nil && req.ImageURL == nil && req.APIConfig == nil && req.MediaAcquisitionMode == nil && req.FetchIntervalMinutes == nil && req.Metadata == nil {
+	if source.Category == models.SourceCategoryNews && req.IsActive != nil && req.Name == nil && req.Type == nil && req.Category == nil && req.FeedURL == nil && req.ImageURL == nil && req.APIConfig == nil && req.MediaAcquisitionMode == nil && req.NormalizationMode == nil && req.IsVerifiedOfficial == nil && req.FetchIntervalMinutes == nil && req.Metadata == nil {
 		action := "disable"
 		if *req.IsActive {
 			action = "enable"
@@ -1055,6 +1100,29 @@ func UpdateContentSource(c *gin.Context) {
 			return
 		}
 		source.MediaAcquisitionMode = parseMediaAcquisitionOverride(req.MediaAcquisitionMode)
+	}
+	if req.NormalizationMode != nil || req.Type != nil {
+		candidateMode := source.NormalizationMode
+		if req.NormalizationMode != nil {
+			candidateMode = req.NormalizationMode
+		}
+		if models.IsShortFormSourceType(source.Type) {
+			resolvedNormMode, err := resolveSourceNormalizationMode(source.Type, candidateMode)
+			if err != nil {
+				c.JSON(http.StatusUnprocessableEntity, authErrorResponse{Message: err.Error(), Code: "INVALID_NORMALIZATION_MODE"})
+				return
+			}
+			source.NormalizationMode = resolvedNormMode
+		} else {
+			if req.NormalizationMode != nil && strings.TrimSpace(*req.NormalizationMode) != "" {
+				c.JSON(http.StatusUnprocessableEntity, authErrorResponse{Message: "normalization_mode is only valid for TIKTOK and INSTAGRAM sources", Code: "INVALID_NORMALIZATION_MODE"})
+				return
+			}
+			source.NormalizationMode = nil
+		}
+	}
+	if req.IsVerifiedOfficial != nil {
+		source.IsVerifiedOfficial = *req.IsVerifiedOfficial
 	}
 
 	if req.Metadata != nil {
@@ -1139,7 +1207,37 @@ func UpdateContentSource(c *gin.Context) {
 		return
 	}
 
+	if source.IsVerifiedOfficial != previousVerifiedOfficial {
+		writeSourceAdminAudit(db, principal, "source.verified_official.update", source.PublicID.String(), map[string]interface{}{
+			"source_name":                   source.Name,
+			"source_type":                   string(source.Type),
+			"previous_is_verified_official": previousVerifiedOfficial,
+			"is_verified_official":          source.IsVerifiedOfficial,
+		})
+	}
+
 	c.JSON(http.StatusOK, mapContentSourceResponse(db, source))
+}
+
+func writeSourceAdminAudit(db *gorm.DB, principal utils.AdminPrincipal, action, resource string, payload map[string]interface{}) {
+	if db == nil {
+		return
+	}
+	entry := models.AuditLog{
+		TenantID:       principal.TenantID,
+		UserID:         principal.UserID,
+		UserEmail:      principal.Email,
+		Action:         action,
+		TargetService:  "content_sources",
+		TargetResource: resource,
+		Status:         "success",
+	}
+	if payload != nil {
+		if raw, err := json.Marshal(payload); err == nil {
+			entry.Payload = datatypes.JSON(raw)
+		}
+	}
+	_ = db.Create(&entry).Error
 }
 
 // DeleteContentSource handles DELETE /admin/sources/:id
@@ -1520,6 +1618,23 @@ func validMediaAcquisitionOverride(value *string) bool {
 	return mode == "" || mode == "inherit" || mode == models.MediaAcquisitionAutomatic || mode == models.MediaAcquisitionManual
 }
 
+func resolveSourceNormalizationMode(sourceType models.SourceType, value *string) (*string, error) {
+	if !models.IsShortFormSourceType(sourceType) {
+		if value != nil && strings.TrimSpace(*value) != "" {
+			return nil, fmt.Errorf("normalization_mode is only valid for TIKTOK and INSTAGRAM sources")
+		}
+		return nil, nil
+	}
+	if value == nil || strings.TrimSpace(*value) == "" {
+		return nil, fmt.Errorf("normalization_mode is required for %s sources", sourceType)
+	}
+	mode := strings.ToLower(strings.TrimSpace(*value))
+	if !models.IsValidNormalizationMode(mode) {
+		return nil, fmt.Errorf("normalization_mode must be one of auto_route, news_dispatches_only, news_and_digest_pods, long_pods_only, clip_radar_only")
+	}
+	return &mode, nil
+}
+
 func mapContentSourceResponse(db *gorm.DB, source models.ContentSource) contentSourceResponse {
 	resolved := contentstage.ResolveMediaAcquisitionMode(db, models.ContentItem{TenantID: source.TenantID, ContentSourceID: &source.PublicID})
 	return contentSourceResponse{
@@ -1533,6 +1648,8 @@ func mapContentSourceResponse(db *gorm.DB, source models.ContentSource) contentS
 		APIConfig:                    json.RawMessage(source.APIConfig),
 		MediaAcquisitionMode:         source.MediaAcquisitionMode,
 		ResolvedMediaAcquisitionMode: resolved,
+		NormalizationMode:            source.NormalizationMode,
+		IsVerifiedOfficial:           source.IsVerifiedOfficial,
 		IsActive:                     source.IsActive,
 		FetchIntervalMinutes:         source.FetchIntervalMinutes,
 		LastFetchedAt:                formatSourceTime(source.LastFetchedAt),

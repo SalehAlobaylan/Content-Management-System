@@ -34,6 +34,87 @@ const storyMatchThresholdDefault = 0.70
 // forever and decay into evergreen topics instead of events.
 const storyActivityWindowDays = 7
 
+const (
+	sharedAudioCosineBoost = 0.06
+	sharedAudioCosineFloor = 0.66
+	sharedAudioMinCreators = 3
+	sharedAudioWindowHours = 48
+)
+
+type reactionStoryCandidate struct {
+	StoryID   uuid.UUID
+	RawCosine float64
+}
+
+const classificationBackfillFilter = "type = ? AND status = ? AND embedding IS NOT NULL AND story_id IS NULL AND COALESCE(feed_visibility, 'visible') <> 'hidden'"
+
+func shouldEvaluateReactionAttachment(policy models.StoryPerspectivesPolicy) bool {
+	return policy.Enabled
+}
+
+func effectiveReactionAttachmentCosine(rawCosine float64, sharedAudioBoostEligible bool) float64 {
+	if sharedAudioBoostEligible && rawCosine >= sharedAudioCosineFloor {
+		boosted := rawCosine + sharedAudioCosineBoost
+		if boosted > 1.0 {
+			return 1.0
+		}
+		return boosted
+	}
+	return rawCosine
+}
+
+func shouldAttachReactionToStory(rawCosine, minCosineAttach float64, sharedAudioBoostEligible bool) bool {
+	return effectiveReactionAttachmentCosine(rawCosine, sharedAudioBoostEligible) >= minCosineAttach
+}
+
+func selectBestReactionCandidate(candidates []reactionStoryCandidate, minCosineAttach float64, hasSharedAudio func(uuid.UUID) bool) (uuid.UUID, bool) {
+	var bestID uuid.UUID
+	bestScore := -1.0
+	for _, candidate := range candidates {
+		if candidate.StoryID == uuid.Nil {
+			continue
+		}
+		boostEligible := hasSharedAudio != nil && hasSharedAudio(candidate.StoryID)
+		effective := effectiveReactionAttachmentCosine(candidate.RawCosine, boostEligible)
+		if effective >= minCosineAttach && effective > bestScore {
+			bestScore = effective
+			bestID = candidate.StoryID
+		}
+	}
+	if bestID == uuid.Nil {
+		return uuid.Nil, false
+	}
+	return bestID, true
+}
+
+func hasSharedAudioStoryLink(db *gorm.DB, tenantID, sharedAudioID string, targetStoryID uuid.UUID, itemT time.Time) bool {
+	sharedAudioID = strings.TrimSpace(sharedAudioID)
+	if db == nil || sharedAudioID == "" || targetStoryID == uuid.Nil {
+		return false
+	}
+	windowStart := itemT.Add(-sharedAudioWindowHours * time.Hour)
+	windowEnd := itemT.Add(sharedAudioWindowHours * time.Hour)
+	var siblings []models.ContentItem
+	if err := db.Model(&models.ContentItem{}).
+		Select("story_id, author, source_name, source_provenance").
+		Where("tenant_id = ? AND shared_audio_id = ? AND UPPER(COALESCE(format, '')) = ?", tenantID, sharedAudioID, string(models.ContentFormatReaction)).
+		Where("COALESCE(published_at, created_at) BETWEEN ? AND ?", windowStart, windowEnd).
+		Find(&siblings).Error; err != nil {
+		return false
+	}
+	creators := make(map[string]struct{}, len(siblings))
+	linkedToTarget := false
+	for _, sib := range siblings {
+		if handle := normalizedCreatorHandle(sib); handle != "" {
+			creators[handle] = struct{}{}
+		}
+		if sib.StoryID != nil && *sib.StoryID == targetStoryID {
+			linkedToTarget = true
+		}
+	}
+	return linkedToTarget && len(creators) >= sharedAudioMinCreators
+}
+
 // classifyContentTopic assigns a first-class topic to one content item from its
 // dense embedding: nearest existing topic by cosine, else a new LLM-labeled
 // topic. Fire-and-forget safe (gorm.DB is goroutine-safe). Best-effort — leaves
@@ -78,13 +159,57 @@ func classifyContentTopic(db *gorm.DB, contentID uuid.UUID) {
 		Distance float64
 	}
 	var nearest nearestRow
-	_ = feedstate.ActiveNewsStoryQuery(db, item.TenantID).
-		Select("public_id, (embedding <=> '"+lit+"') AS distance").
-		Where("tenant_id = ? AND embedding IS NOT NULL AND embedding_space_id = ?", item.TenantID, *item.EmbeddingSpaceID).
-		Where("last_member_at IS NULL OR last_member_at BETWEEN ? AND ?", windowStart, windowEnd).
-		Order("embedding <=> '" + lit + "'").
-		Limit(1).
-		Scan(&nearest).Error
+
+	isReaction := item.Format != nil && strings.EqualFold(strings.TrimSpace(*item.Format), string(models.ContentFormatReaction))
+	if isReaction {
+		perspectivesPolicy := loadStoryPerspectivesPolicy(db, item.TenantID)
+		if !shouldEvaluateReactionAttachment(perspectivesPolicy) {
+			_ = db.Model(&models.ContentItem{}).Where("tenant_id = ? AND public_id = ?", item.TenantID, item.PublicID).UpdateColumn("feed_visibility", "hidden").Error
+			return
+		}
+		threshold := perspectivesPolicy.MinCosineAttach
+		if threshold <= 0 {
+			threshold = 0.72
+		}
+		var candidateRows []nearestRow
+		_ = feedstate.ActiveNewsStoryQuery(db, item.TenantID).
+			Select("public_id, (embedding <=> '"+lit+"') AS distance").
+			Where("tenant_id = ? AND embedding IS NOT NULL AND embedding_space_id = ?", item.TenantID, *item.EmbeddingSpaceID).
+			Where("last_member_at IS NULL OR last_member_at BETWEEN ? AND ?", windowStart, windowEnd).
+			Order("embedding <=> '" + lit + "'").
+			Limit(5).
+			Scan(&candidateRows).Error
+		candidates := make([]reactionStoryCandidate, 0, len(candidateRows))
+		for _, row := range candidateRows {
+			candidates = append(candidates, reactionStoryCandidate{
+				StoryID:   row.PublicID,
+				RawCosine: 1.0 - row.Distance,
+			})
+		}
+		sharedAudioID := derefStr(item.SharedAudioID)
+		if bestStoryID, ok := selectBestReactionCandidate(candidates, threshold, func(storyID uuid.UUID) bool {
+			return hasSharedAudioStoryLink(db, item.TenantID, sharedAudioID, storyID, itemT)
+		}); ok {
+			assignTopicToItem(db, &item, bestStoryID, emb)
+			_ = db.Model(&models.ContentItem{}).Where("tenant_id = ? AND public_id = ?", item.TenantID, item.PublicID).UpdateColumn("feed_visibility", "visible").Error
+			return
+		}
+		if !perspectivesPolicy.AllowStandaloneStory {
+			_ = db.Model(&models.ContentItem{}).Where("tenant_id = ? AND public_id = ?", item.TenantID, item.PublicID).UpdateColumn("feed_visibility", "hidden").Error
+			return
+		}
+		if len(candidateRows) > 0 {
+			nearest = candidateRows[0]
+		}
+	} else {
+		_ = feedstate.ActiveNewsStoryQuery(db, item.TenantID).
+			Select("public_id, (embedding <=> '"+lit+"') AS distance").
+			Where("tenant_id = ? AND embedding IS NOT NULL AND embedding_space_id = ?", item.TenantID, *item.EmbeddingSpaceID).
+			Where("last_member_at IS NULL OR last_member_at BETWEEN ? AND ?", windowStart, windowEnd).
+			Order("embedding <=> '" + lit + "'").
+			Limit(1).
+			Scan(&nearest).Error
+	}
 
 	// Event-level threshold, admin-tunable per tenant via RankingConfig.
 	threshold := loadTenantConfig(db, item.TenantID).StoryMatchThreshold
@@ -179,6 +304,7 @@ func holdStoryClassification(db *gorm.DB, tenantID, itemSpaceID string) bool {
 // centroid. Decrements the previous topic's count when an item is moved.
 func assignTopicToItem(db *gorm.DB, item *models.ContentItem, topicID uuid.UUID, emb []float32) {
 	alreadyMember := false
+	isReaction := item.Format != nil && strings.EqualFold(strings.TrimSpace(*item.Format), string(models.ContentFormatReaction))
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		instance, err := feedstate.CampaignInstanceForItem(tx, item.TenantID, item.PublicID)
 		if err != nil {
@@ -214,14 +340,18 @@ func assignTopicToItem(db *gorm.DB, item *models.ContentItem, topicID uuid.UUID,
 		if current.EmbeddingSpaceID == nil {
 			return fmt.Errorf("news item has no embedding space for story membership update")
 		}
+		isReaction = current.Format != nil && strings.EqualFold(strings.TrimSpace(*current.Format), string(models.ContentFormatReaction))
 		alreadyMember = current.StoryID != nil && *current.StoryID == topicID
-		if current.StoryID != nil && *current.StoryID != topicID {
+		if !isReaction && current.StoryID != nil && *current.StoryID != topicID {
 			tx.Model(&models.Story{}).
 				Where("tenant_id = ? AND public_id = ?", current.TenantID, *current.StoryID).
 				UpdateColumn("article_count", gorm.Expr("GREATEST(article_count - 1, 0)"))
 		}
 
-		if !alreadyMember {
+		// Creator REACTION items attach as a secondary perspective layer without
+		// shifting the journalistic story centroid, inflating article_count, or
+		// extending last_member_at.
+		if !alreadyMember && !isReaction {
 			var topic models.Story
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 				Where("tenant_id = ? AND public_id = ?", current.TenantID, topicID).First(&topic).Error; err != nil {
@@ -267,14 +397,14 @@ func assignTopicToItem(db *gorm.DB, item *models.ContentItem, topicID uuid.UUID,
 	item.StoryID = &topicID
 
 	if !alreadyMember {
-		// A story just gained a member — a news event the feed must reflect.
-		// Invalidate the read-through cache (next read assembles live) and
-		// recompute this story's related-story order at write time (debounced;
-		// cross-encoder reranked when NewsRerankEnabled).
+		// Invalidate the read-through cache so the feed reflects the new member
+		// or attached perspective.
 		markNewsSnapshotDirty(db, item.TenantID)
-		go refreshStoryRelated(db, item.TenantID, topicID)
-		// Source-grounded story digest (debounced/gated/best-effort; Slice 8).
-		go refreshStorySummary(db, item.TenantID, topicID)
+		if !isReaction {
+			go refreshStoryRelated(db, item.TenantID, topicID)
+			// Source-grounded story digest (debounced/gated/best-effort; Slice 8).
+			go refreshStorySummary(db, item.TenantID, topicID)
+		}
 	}
 }
 
@@ -350,7 +480,7 @@ func StartClassificationBackfill(db *gorm.DB) {
 		for {
 			var remaining int64
 			db.Model(&models.ContentItem{}).
-				Where("type = ? AND status = ? AND embedding IS NOT NULL AND story_id IS NULL",
+				Where(classificationBackfillFilter,
 					models.ContentTypeNews, models.ContentStatusReady).
 				Count(&remaining)
 			if remaining == 0 {
@@ -370,7 +500,7 @@ func StartClassificationBackfill(db *gorm.DB) {
 			// stories form in event order (an item only joins stories active
 			// near its own publish time), so backfill must replay history.
 			db.Model(&models.ContentItem{}).
-				Where("type = ? AND status = ? AND embedding IS NOT NULL AND story_id IS NULL",
+				Where(classificationBackfillFilter,
 					models.ContentTypeNews, models.ContentStatusReady).
 				Order("COALESCE(published_at, created_at) ASC").
 				Limit(batchSize).

@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -121,6 +122,8 @@ const stuckThresholdHours = 24
 type adminContentItemResponse struct {
 	ID                         string                 `json:"id"`
 	Type                       string                 `json:"type"`
+	Format                     *string                `json:"format,omitempty"`
+	Source                     string                 `json:"source,omitempty"`
 	Status                     string                 `json:"status"`
 	Title                      string                 `json:"title"`
 	BodyText                   *string                `json:"body_text,omitempty"`
@@ -128,6 +131,11 @@ type adminContentItemResponse struct {
 	Author                     *string                `json:"author,omitempty"`
 	SourceID                   *string                `json:"source_id,omitempty"`
 	SourceName                 *string                `json:"source_name,omitempty"`
+	SourceProvenance           datatypes.JSON         `json:"source_provenance,omitempty"`
+	SlideGallery               datatypes.JSON         `json:"slide_gallery,omitempty"`
+	CompanionAudioURL          *string                `json:"companion_audio_url,omitempty"`
+	CompanionAudioDurationSec  *int                   `json:"companion_audio_duration_sec,omitempty"`
+	IsVerifiedOfficialSource   bool                   `json:"is_verified_official_source"`
 	MediaURL                   *string                `json:"media_url,omitempty"`
 	ThumbnailURL               *string                `json:"thumbnail_url,omitempty"`
 	OriginalURL                *string                `json:"original_url,omitempty"`
@@ -1121,6 +1129,8 @@ func mapAdminContentItemResponse(item models.ContentItem) adminContentItemRespon
 	return adminContentItemResponse{
 		ID:                         item.PublicID.String(),
 		Type:                       string(item.Type),
+		Format:                     item.Format,
+		Source:                     string(item.Source),
 		Status:                     string(item.Status),
 		Title:                      title,
 		BodyText:                   item.BodyText,
@@ -1128,6 +1138,11 @@ func mapAdminContentItemResponse(item models.ContentItem) adminContentItemRespon
 		Author:                     item.Author,
 		SourceID:                   item.SourceFeedURL,
 		SourceName:                 item.SourceName,
+		SourceProvenance:           item.SourceProvenance,
+		SlideGallery:               item.SlideGallery,
+		CompanionAudioURL:          item.CompanionAudioURL,
+		CompanionAudioDurationSec:  item.CompanionAudioDurationSec,
+		IsVerifiedOfficialSource:   item.IsVerifiedOfficialSource,
 		MediaURL:                   item.MediaURL,
 		ThumbnailURL:               item.ThumbnailURL,
 		OriginalURL:                item.OriginalURL,

@@ -32,25 +32,53 @@ const (
 type ContentFormat string
 
 const (
-	ContentFormatArticle ContentFormat = "ARTICLE"
-	ContentFormatTweet   ContentFormat = "TWEET"
-	ContentFormatComment ContentFormat = "COMMENT"
+	ContentFormatArticle  ContentFormat = "ARTICLE"
+	ContentFormatDispatch ContentFormat = "DISPATCH"
+	ContentFormatCarousel ContentFormat = "CAROUSEL"
+	ContentFormatTweet    ContentFormat = "TWEET"
+	ContentFormatReaction ContentFormat = "REACTION"
+	ContentFormatComment  ContentFormat = "COMMENT"
 )
 
 // SourceType enum
 type SourceType string
 
 const (
-	SourceTypeRSS      SourceType = "RSS"
-	SourceTypeWebsite  SourceType = "WEBSITE"
-	SourceTypeTelegram SourceType = "TELEGRAM"
-	SourceTypeTwitter  SourceType = "TWITTER"
-	SourceTypeReddit   SourceType = "REDDIT"
-	SourceTypePodcast  SourceType = "PODCAST"
-	SourceTypeYouTube  SourceType = "YOUTUBE"
-	SourceTypeUpload   SourceType = "UPLOAD"
-	SourceTypeManual   SourceType = "MANUAL"
+	SourceTypeRSS       SourceType = "RSS"
+	SourceTypeWebsite   SourceType = "WEBSITE"
+	SourceTypeTelegram  SourceType = "TELEGRAM"
+	SourceTypeTwitter   SourceType = "TWITTER"
+	SourceTypeReddit    SourceType = "REDDIT"
+	SourceTypePodcast   SourceType = "PODCAST"
+	SourceTypeYouTube   SourceType = "YOUTUBE"
+	SourceTypeTikTok    SourceType = "TIKTOK"
+	SourceTypeInstagram SourceType = "INSTAGRAM"
+	SourceTypeUpload    SourceType = "UPLOAD"
+	SourceTypeManual    SourceType = "MANUAL"
+
+	NormalizationModeAutoRoute          = "auto_route"
+	NormalizationModeNewsDispatchesOnly = "news_dispatches_only"
+	NormalizationModeNewsAndDigestPods  = "news_and_digest_pods"
+	NormalizationModeLongPodsOnly       = "long_pods_only"
+	NormalizationModeClipRadarOnly      = "clip_radar_only"
 )
+
+func IsShortFormSourceType(t SourceType) bool {
+	return t == SourceTypeTikTok || t == SourceTypeInstagram
+}
+
+func IsValidNormalizationMode(mode string) bool {
+	switch mode {
+	case NormalizationModeAutoRoute,
+		NormalizationModeNewsDispatchesOnly,
+		NormalizationModeNewsAndDigestPods,
+		NormalizationModeLongPodsOnly,
+		NormalizationModeClipRadarOnly:
+		return true
+	default:
+		return false
+	}
+}
 
 // Source categories decide which feed/management surface owns a source.
 const (
@@ -126,10 +154,19 @@ type ContentItem struct {
 	ContentLanguage *string `gorm:"type:varchar(16);index" json:"content_language,omitempty"`
 
 	// Media
-	MediaURL     *string `gorm:"type:text" json:"media_url,omitempty"`
-	ThumbnailURL *string `gorm:"type:text" json:"thumbnail_url,omitempty"`
-	OriginalURL  *string `gorm:"type:text" json:"original_url,omitempty"`
-	DurationSec  *int    `gorm:"type:integer" json:"duration_sec,omitempty"`
+	MediaURL                  *string        `gorm:"type:text" json:"media_url,omitempty"`
+	ThumbnailURL              *string        `gorm:"type:text" json:"thumbnail_url,omitempty"`
+	OriginalURL               *string        `gorm:"type:text" json:"original_url,omitempty"`
+	DurationSec               *int           `gorm:"type:integer" json:"duration_sec,omitempty"`
+	SourceProvenance          datatypes.JSON `gorm:"type:jsonb" json:"source_provenance,omitempty"`
+	SlideGallery              datatypes.JSON `gorm:"type:jsonb" json:"slide_gallery,omitempty"`
+	CompanionAudioURL         *string        `gorm:"type:text" json:"companion_audio_url,omitempty"`
+	CompanionAudioDurationSec *int           `gorm:"type:integer" json:"companion_audio_duration_sec,omitempty"`
+	IsVerifiedOfficialSource  bool           `gorm:"not null;default:false" json:"is_verified_official_source"`
+	SharedAudioID             *string        `gorm:"type:varchar(160)" json:"shared_audio_id,omitempty"`
+	ClipAnchorBoostScore      float64        `gorm:"not null;default:0" json:"clip_anchor_boost_score"`
+	SynthesisMode             string         `gorm:"type:varchar(32);not null;default:'raw'" json:"synthesis_mode"`
+	StitchedPartManifest      datatypes.JSON `gorm:"type:jsonb" json:"stitched_part_manifest,omitempty"`
 
 	// Media atomization/feed-unit lineage. Parent long-form media rows keep
 	// IsFeedUnit=false by default; chapter children become the feed units.

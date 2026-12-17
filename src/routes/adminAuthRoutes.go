@@ -106,6 +106,7 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.POST("/discovery/build-graph", perm("source", "write"), controllers.BuildGraph)
 	adminGroup.POST("/discovery/import-youtube", perm("source", "write"), controllers.ImportYouTube)
 	adminGroup.POST("/discovery/import-youtube-links", perm("source", "write"), controllers.ImportYouTubeLinks)
+	adminGroup.POST("/discovery/short-form/run", perm("source", "write"), controllers.RunShortFormDiscovery)
 	adminGroup.GET("/discovery/authorities", perm("source", "read"), controllers.GetAuthorities)
 
 	adminGroup.GET("/content", perm("content", "read"), controllers.ListContentItems)
@@ -628,6 +629,12 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.GET("/social-pulse/trending-overrides", perm("content", "read"), controllers.AdminListTrendingOverrides)
 	adminGroup.POST("/social-pulse/trending-overrides", perm("content", "write"), controllers.AdminCreateTrendingOverride)
 	adminGroup.DELETE("/social-pulse/trending-overrides/:id", perm("content", "write"), controllers.AdminDeleteTrendingOverride)
+	adminGroup.GET("/short-form/policy", perm("content", "read"), controllers.AdminGetShortFormPolicy)
+	adminGroup.PUT("/short-form/policy", perm("content", "write"), controllers.AdminUpdateShortFormPolicy)
+	adminGroup.GET("/short-form/decisions", perm("content", "read"), controllers.AdminListShortFormDecisions)
+	adminGroup.GET("/short-form/perspectives-policy", perm("content", "read"), controllers.AdminGetStoryPerspectivesPolicy)
+	adminGroup.PUT("/short-form/perspectives-policy", perm("content", "write"), controllers.AdminUpdateStoryPerspectivesPolicy)
+	adminGroup.GET("/short-form/series", perm("content", "read"), controllers.AdminListSeriesBuffers)
 
 	// Real User Experience (RUX) — browser-observed reliability cockpit. Reuses
 	// the `feed` permission resource (consumer-edge experience, same family).

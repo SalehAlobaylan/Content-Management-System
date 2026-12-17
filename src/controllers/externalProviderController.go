@@ -1,11 +1,14 @@
 package controllers
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -80,12 +83,12 @@ func InternalGetExternalProviderPolicies(c *gin.Context) {
 	}
 	allowance := CheckTenantSpendAllowance(db, tenantID, "external_data", 0, "external_provider_mesh", "")
 	c.JSON(http.StatusOK, gin.H{
-		"tenant_id":       tenantID,
-		"schema_ready":    tableAvailable,
-		"policies":        policies,
-		"allowance":       allowance,
-		"observed_at":     time.Now().UTC(),
-		"capabilities":    models.SupportedExternalCapabilities,
+		"tenant_id":    tenantID,
+		"schema_ready": tableAvailable,
+		"policies":     policies,
+		"allowance":    allowance,
+		"observed_at":  time.Now().UTC(),
+		"capabilities": models.SupportedExternalCapabilities,
 	})
 }
 
@@ -368,7 +371,30 @@ func AdminUpdateExternalProviderPolicy(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update external provider policy"})
 		return
 	}
+	notifyAggregationExternalPolicyChanged(principal.TenantID)
 	c.JSON(http.StatusOK, updated)
+}
+
+func notifyAggregationExternalPolicyChanged(tenantID string) {
+	base := strings.TrimRight(os.Getenv("AGGREGATION_BASE_URL"), "/")
+	if base == "" {
+		return
+	}
+	payload, _ := json.Marshal(map[string]string{"tenant_id": tenantID})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/internal/external-providers/policy-changed", bytes.NewReader(payload))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+aggregationInternalServiceToken())
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+		if err == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
 }
 
 type externalAdapterHealthView struct {

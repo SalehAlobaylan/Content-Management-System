@@ -84,9 +84,10 @@ type studioContentDTO struct {
 	StorageTier   *string `json:"storage_tier,omitempty"`
 	CaptionState  *string `json:"caption_state,omitempty"`
 	// Download-time engagement signals (from content_item.metadata).
-	Heatmap         []heatmapPoint           `json:"heatmap,omitempty"`
-	SponsorSegments []sponsorSegment         `json:"sponsor_segments,omitempty"`
-	UpstreamSignal  *studioUpstreamSignalDTO `json:"upstream_signal,omitempty"`
+	Heatmap         []heatmapPoint               `json:"heatmap,omitempty"`
+	SponsorSegments []sponsorSegment             `json:"sponsor_segments,omitempty"`
+	UpstreamSignal  *studioUpstreamSignalDTO     `json:"upstream_signal,omitempty"`
+	ClipAnchors     []models.ShortFormClipAnchor `json:"clip_anchors,omitempty"`
 }
 
 type studioTranscriptDTO struct {
@@ -102,19 +103,19 @@ type studioTranscriptDTO struct {
 }
 
 type studioChapterDTO struct {
-	ID                   string   `json:"id,omitempty"`
-	Title                string   `json:"title"`
-	Summary              *string  `json:"summary,omitempty"`
-	StartMs              int      `json:"start_ms"`
-	EndMs                int      `json:"end_ms"`
-	Source               string   `json:"source"`
-	Status               string   `json:"status,omitempty"`
-	Confidence           *float64 `json:"confidence,omitempty"`
-	ContextLabel         *string  `json:"context_label,omitempty"`
-	BoundaryReason       *string  `json:"boundary_reason,omitempty"`
-	StandaloneScore      *float64 `json:"standalone_score,omitempty"`
-	ContainsSponsorIntro bool     `json:"contains_sponsor_intro,omitempty"`
-	NeedsReviewReason    *string  `json:"needs_review_reason,omitempty"`
+	ID                   string          `json:"id,omitempty"`
+	Title                string          `json:"title"`
+	Summary              *string         `json:"summary,omitempty"`
+	StartMs              int             `json:"start_ms"`
+	EndMs                int             `json:"end_ms"`
+	Source               string          `json:"source"`
+	Status               string          `json:"status,omitempty"`
+	Confidence           *float64        `json:"confidence,omitempty"`
+	ContextLabel         *string         `json:"context_label,omitempty"`
+	BoundaryReason       *string         `json:"boundary_reason,omitempty"`
+	StandaloneScore      *float64        `json:"standalone_score,omitempty"`
+	ContainsSponsorIntro bool            `json:"contains_sponsor_intro,omitempty"`
+	NeedsReviewReason    *string         `json:"needs_review_reason,omitempty"`
 	DurationBucket       *string         `json:"duration_bucket,omitempty"`
 	ChildContentItemID   *string         `json:"child_content_item_id,omitempty"`
 	HookScore            *float64        `json:"hook_score,omitempty"`
@@ -343,6 +344,12 @@ func GetStudio(c *gin.Context) {
 			PrescreenStatus:    upstreamSig.PrescreenStatus,
 			PrescreenReason:    upstreamSig.PrescreenReason,
 		}
+	}
+	var clipAnchors []models.ShortFormClipAnchor
+	if err := db.Where("tenant_id = ? AND parent_content_item_id = ?", principal.TenantID, item.PublicID).
+		Order("match_confidence DESC, clip_views DESC").
+		Find(&clipAnchors).Error; err == nil && len(clipAnchors) > 0 {
+		resp.Content.ClipAnchors = clipAnchors
 	}
 	resp.TranscriptAudit = studioAuditSummary(db, principal.TenantID, item.PublicID.String())
 
@@ -587,16 +594,16 @@ func GenerateChapters(c *gin.Context) {
 
 type saveChaptersRequest struct {
 	Chapters []struct {
-		Title                string   `json:"title"`
-		Summary              *string  `json:"summary"`
-		StartMs              int      `json:"start_ms"`
-		EndMs                *int     `json:"end_ms"`
-		Source               string   `json:"source"`
-		Status               string   `json:"status"`
-		Confidence           *float64 `json:"confidence"`
-		ContextLabel         *string  `json:"context_label"`
-		BoundaryReason       *string  `json:"boundary_reason"`
-		StandaloneScore      *float64 `json:"standalone_score"`
+		Title                string          `json:"title"`
+		Summary              *string         `json:"summary"`
+		StartMs              int             `json:"start_ms"`
+		EndMs                *int            `json:"end_ms"`
+		Source               string          `json:"source"`
+		Status               string          `json:"status"`
+		Confidence           *float64        `json:"confidence"`
+		ContextLabel         *string         `json:"context_label"`
+		BoundaryReason       *string         `json:"boundary_reason"`
+		StandaloneScore      *float64        `json:"standalone_score"`
 		ContainsSponsorIntro bool            `json:"contains_sponsor_intro"`
 		NeedsReviewReason    *string         `json:"needs_review_reason"`
 		HookScore            *float64        `json:"hook_score"`

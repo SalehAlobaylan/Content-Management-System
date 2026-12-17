@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -56,6 +57,14 @@ type internalCreateContentItemRequest struct {
 	MediaURL                  *string                       `json:"media_url"`
 	ThumbnailURL              *string                       `json:"thumbnail_url"`
 	DurationSec               *int                          `json:"duration_sec"`
+	SourceProvenance          map[string]interface{}        `json:"source_provenance,omitempty"`
+	SlideGallery              []map[string]interface{}      `json:"slide_gallery,omitempty"`
+	CompanionAudioURL         *string                       `json:"companion_audio_url,omitempty"`
+	CompanionAudioDurationSec *int                          `json:"companion_audio_duration_sec,omitempty"`
+	IsVerifiedOfficialSource  *bool                         `json:"is_verified_official_source,omitempty"`
+	SharedAudioID             *string                       `json:"shared_audio_id,omitempty"`
+	SynthesisMode             *string                       `json:"synthesis_mode,omitempty"`
+	StitchedPartManifest      []map[string]interface{}      `json:"stitched_part_manifest,omitempty"`
 	TopicTags                 []string                      `json:"topic_tags"`
 	Metadata                  map[string]interface{}        `json:"metadata"`
 	PublishedAt               *string                       `json:"published_at"`
@@ -642,10 +651,91 @@ func mediaArtifactDurationVerified(item models.ContentItem, incoming map[string]
 	return false
 }
 
+const maxSlideGallerySlides = 12
+
+func validateReactionNoRawPII(title string, excerpt, body, author *string, provenance map[string]interface{}) error {
+	if ContainsRawPII(title) || ContainsRawPII(derefStr(excerpt)) || ContainsRawPII(derefStr(body)) || ContainsRawPII(derefStr(author)) {
+		return errors.New("reaction content contains raw PII")
+	}
+	if provenance != nil {
+		if displayName, ok := provenance["creator_display_name"].(string); ok && ContainsRawPII(displayName) {
+			return errors.New("reaction content contains raw PII")
+		}
+	}
+	return nil
+}
+
+func validateSlideGallery(slides []map[string]interface{}) error {
+	if len(slides) > maxSlideGallerySlides {
+		return fmt.Errorf("slide_gallery cannot exceed %d slides", maxSlideGallerySlides)
+	}
+	for i, slide := range slides {
+		rawURL, ok := slide["image_url"].(string)
+		if !ok {
+			return fmt.Errorf("slide_gallery[%d].image_url must be a valid http(s) URL", i)
+		}
+		u := strings.TrimSpace(rawURL)
+		parsed, err := url.Parse(u)
+		if err != nil || u == "" || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return fmt.Errorf("slide_gallery[%d].image_url must be a valid http(s) URL", i)
+		}
+	}
+	return nil
+}
+
+func validateStitchedPartManifest(entries []map[string]interface{}) error {
+	for i, entry := range entries {
+		rawURL, ok := entry["original_url"].(string)
+		if !ok || !isValidHTTPURL(rawURL) {
+			return fmt.Errorf("stitched_part_manifest[%d].original_url must be a valid http(s) URL", i)
+		}
+	}
+	return nil
+}
+
+// isExpiringUpstreamShortFormCDN detects short-lived TikTok/Instagram/Meta CDN
+// hosts that expire in hours and must never be persisted as Wahb playback URLs.
+func isExpiringUpstreamShortFormCDN(rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return false
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if strings.Contains(host, "tiktokcdn") {
+		return true
+	}
+	if host == "cdninstagram.com" || strings.HasSuffix(host, ".cdninstagram.com") {
+		return true
+	}
+	if host == "fbcdn.net" || strings.HasSuffix(host, ".fbcdn.net") {
+		return true
+	}
+	return false
+}
+
+func artifactsContainExpiringUpstreamCDN(req internalUpdateArtifactsRequest) bool {
+	for _, candidate := range []*string{req.PlaybackURL, req.FallbackPlaybackURL, req.MediaURL} {
+		if candidate != nil && isExpiringUpstreamShortFormCDN(*candidate) {
+			return true
+		}
+	}
+	for _, rendition := range req.MediaRenditions {
+		if rawURL, ok := rendition["url"].(string); ok && isExpiringUpstreamShortFormCDN(rawURL) {
+			return true
+		}
+		if rawURL, ok := rendition["playback_url"].(string); ok && isExpiringUpstreamShortFormCDN(rawURL) {
+			return true
+		}
+	}
+	return false
+}
+
 // InternalCreateContentItem handles POST /internal/content-items
 func InternalCreateContentItem(c *gin.Context) {
-	db := c.MustGet("db").(*gorm.DB)
-
 	var req internalCreateContentItemRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
@@ -656,6 +746,27 @@ func InternalCreateContentItem(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Missing required fields"})
 		return
 	}
+	reqKind := models.ContentType(strings.ToUpper(req.Type))
+	if (reqKind == models.ContentTypeVideo || reqKind == models.ContentTypePodcast) && req.MediaURL != nil && isExpiringUpstreamShortFormCDN(*req.MediaURL) {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Expiring upstream TikTok/Instagram CDN URLs cannot be stored as playback media", "code": "EXPIRED_UPSTREAM_CDN_FORBIDDEN"})
+		return
+	}
+	if err := validateSlideGallery(req.SlideGallery); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := validateStitchedPartManifest(req.StitchedPartManifest); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "INVALID_STITCHED_MANIFEST_URL"})
+		return
+	}
+	if req.Format != nil && strings.EqualFold(strings.TrimSpace(*req.Format), string(models.ContentFormatReaction)) {
+		if err := validateReactionNoRawPII(req.Title, req.Excerpt, req.BodyText, req.Author, req.SourceProvenance); err != nil {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error(), "code": "REACTION_RAW_PII_REJECTED"})
+			return
+		}
+	}
+
+	db := c.MustGet("db").(*gorm.DB)
 
 	if err := validateContentResetReplayIngest("", req); err != nil {
 		c.JSON(http.StatusGone, gin.H{"error": err.Error(), "code": "CONTENT_RESET_DISCONTINUED"})
@@ -669,6 +780,7 @@ func InternalCreateContentItem(c *gin.Context) {
 
 	var contentSourceID *uuid.UUID
 	var sourceRunRequestID *uint
+	var sourceVerifiedOfficial bool
 	if strings.TrimSpace(req.ContentSourceID) != "" || strings.TrimSpace(req.SourceRunRequestID) != "" {
 		sourcePublicID, err := uuid.Parse(strings.TrimSpace(req.ContentSourceID))
 		if err != nil {
@@ -681,6 +793,7 @@ func InternalCreateContentItem(c *gin.Context) {
 			return
 		}
 		contentSourceID = &sourcePublicID
+		sourceVerifiedOfficial = source.IsVerifiedOfficial
 		if strings.TrimSpace(req.SourceRunRequestID) != "" {
 			runRequest, err := sourceRunRequestByPublicID(db, lineageTenantID, req.SourceRunRequestID)
 			if err != nil || runRequest.ContentSourceID != sourcePublicID {
@@ -884,6 +997,22 @@ func InternalCreateContentItem(c *gin.Context) {
 	}
 
 	metadataJSON, _ := json.Marshal(stripSourceRunAttributionMetadata(req.Metadata))
+	var sourceProvenanceJSON datatypes.JSON
+	if req.SourceProvenance != nil {
+		if encoded, err := json.Marshal(req.SourceProvenance); err == nil {
+			sourceProvenanceJSON = datatypes.JSON(encoded)
+		}
+	}
+	var slideGalleryJSON datatypes.JSON
+	if len(req.SlideGallery) > 0 {
+		if encoded, err := json.Marshal(req.SlideGallery); err == nil {
+			slideGalleryJSON = datatypes.JSON(encoded)
+		}
+	}
+	isVerifiedOfficialSource := sourceVerifiedOfficial
+	if req.IsVerifiedOfficialSource != nil && *req.IsVerifiedOfficialSource {
+		isVerifiedOfficialSource = true
+	}
 
 	// Normalize kind + format. New callers send type='NEWS' with an explicit
 	// format. Back-compat: legacy callers may still send type=ARTICLE/TWEET/
@@ -901,6 +1030,29 @@ func InternalCreateContentItem(c *gin.Context) {
 			format = &f
 		}
 		kind = models.ContentTypeNews
+	}
+
+	var sharedAudioID *string
+	if req.SharedAudioID != nil && strings.TrimSpace(*req.SharedAudioID) != "" {
+		v := strings.TrimSpace(*req.SharedAudioID)
+		sharedAudioID = &v
+	}
+	synthesisMode := models.SeriesSynthesisModeRaw
+	if req.SynthesisMode != nil {
+		switch strings.ToLower(strings.TrimSpace(*req.SynthesisMode)) {
+		case models.SeriesSynthesisModeStitchedSeries:
+			synthesisMode = models.SeriesSynthesisModeStitchedSeries
+		case models.SeriesSynthesisModeMultiVoiceBriefing:
+			synthesisMode = models.SeriesSynthesisModeMultiVoiceBriefing
+		case models.SeriesSynthesisModeCreatorDigest:
+			synthesisMode = models.SeriesSynthesisModeCreatorDigest
+		}
+	}
+	var stitchedPartManifestJSON datatypes.JSON
+	if len(req.StitchedPartManifest) > 0 {
+		if encoded, err := json.Marshal(req.StitchedPartManifest); err == nil {
+			stitchedPartManifestJSON = datatypes.JSON(encoded)
+		}
 	}
 	if mediaDurationBelowAdmission(kind, req.DurationSec) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Media duration is below the Pods minimum", "code": "PODS_DURATION_BELOW_MINIMUM"})
@@ -934,29 +1086,43 @@ func InternalCreateContentItem(c *gin.Context) {
 	}
 
 	item := models.ContentItem{
-		PublicID:           uuid.New(),
-		TenantID:           lineageTenantID,
-		Type:               kind,
-		Format:             format,
-		Source:             models.SourceType(strings.ToUpper(req.Source)),
-		Status:             models.ContentStatus(strings.ToUpper(req.Status)),
-		IdempotencyKey:     &idempotencyKey,
-		Title:              &req.Title,
-		BodyText:           req.BodyText,
-		Excerpt:            req.Excerpt,
-		ContentLanguage:    normalizeContentLanguage(req.ContentLanguage),
-		Author:             req.Author,
-		SourceName:         &req.SourceName,
-		SourceFeedURL:      req.SourceFeedURL,
-		ContentSourceID:    contentSourceID,
-		SourceRunRequestID: sourceRunRequestID,
-		MediaURL:           req.MediaURL,
-		ThumbnailURL:       req.ThumbnailURL,
-		OriginalURL:        &req.OriginalURL,
-		DurationSec:        req.DurationSec,
-		TopicTags:          req.TopicTags,
-		Metadata:           datatypes.JSON(metadataJSON),
-		PublishedAt:        publishedAt,
+		PublicID:                  uuid.New(),
+		TenantID:                  lineageTenantID,
+		Type:                      kind,
+		Format:                    format,
+		Source:                    models.SourceType(strings.ToUpper(req.Source)),
+		Status:                    models.ContentStatus(strings.ToUpper(req.Status)),
+		IdempotencyKey:            &idempotencyKey,
+		Title:                     &req.Title,
+		BodyText:                  req.BodyText,
+		Excerpt:                   req.Excerpt,
+		ContentLanguage:           normalizeContentLanguage(req.ContentLanguage),
+		Author:                    req.Author,
+		SourceName:                &req.SourceName,
+		SourceFeedURL:             req.SourceFeedURL,
+		ContentSourceID:           contentSourceID,
+		SourceRunRequestID:        sourceRunRequestID,
+		MediaURL:                  req.MediaURL,
+		ThumbnailURL:              req.ThumbnailURL,
+		OriginalURL:               &req.OriginalURL,
+		DurationSec:               req.DurationSec,
+		SourceProvenance:          sourceProvenanceJSON,
+		SlideGallery:              slideGalleryJSON,
+		CompanionAudioURL:         req.CompanionAudioURL,
+		CompanionAudioDurationSec: req.CompanionAudioDurationSec,
+		IsVerifiedOfficialSource:  isVerifiedOfficialSource,
+		SharedAudioID:             sharedAudioID,
+		SynthesisMode:             synthesisMode,
+		StitchedPartManifest:      stitchedPartManifestJSON,
+		TopicTags:                 req.TopicTags,
+		Metadata:                  datatypes.JSON(metadataJSON),
+		PublishedAt:               publishedAt,
+	}
+	if kind == models.ContentTypeNews && format != nil && *format == string(models.ContentFormatReaction) {
+		perspectivesPolicy := loadStoryPerspectivesPolicy(db, lineageTenantID)
+		if !perspectivesPolicy.AllowStandaloneStory {
+			item.FeedVisibility = "hidden"
+		}
 	}
 	if kind == models.ContentTypeVideo || kind == models.ContentTypePodcast {
 		waiting := "waiting_media"
@@ -1300,7 +1466,6 @@ func contentItemHasRequiredArtifact(item *models.ContentItem) bool {
 
 // InternalUpdateContentArtifacts handles PATCH /internal/content-items/:id/artifacts
 func InternalUpdateContentArtifacts(c *gin.Context) {
-	db := c.MustGet("db").(*gorm.DB)
 	publicID := c.Param("id")
 	id, err := uuid.Parse(publicID)
 	if err != nil {
@@ -1313,7 +1478,12 @@ func InternalUpdateContentArtifacts(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
 		return
 	}
+	if artifactsContainExpiringUpstreamCDN(req) {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Expiring upstream TikTok/Instagram CDN URLs cannot be stored as playback artifacts", "code": "EXPIRED_UPSTREAM_CDN_FORBIDDEN"})
+		return
+	}
 
+	db := c.MustGet("db").(*gorm.DB)
 	var item models.ContentItem
 	if err := db.Where("public_id = ?", id).First(&item).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Content not found"})
@@ -2425,6 +2595,8 @@ type internalListContentItemResponse struct {
 	Type                string                 `json:"type"`
 	Source              string                 `json:"source"`
 	Status              string                 `json:"status"`
+	SourceName          *string                `json:"source_name,omitempty"`
+	SourceFeedURL       *string                `json:"source_feed_url,omitempty"`
 	OriginalURL         string                 `json:"original_url"`
 	MediaURL            *string                `json:"media_url,omitempty"`
 	PlaybackURL         *string                `json:"playback_url,omitempty"`
@@ -2511,6 +2683,8 @@ func InternalListContentItems(c *gin.Context) {
 			Type:                string(item.Type),
 			Source:              string(item.Source),
 			Status:              string(item.Status),
+			SourceName:          item.SourceName,
+			SourceFeedURL:       item.SourceFeedURL,
 			OriginalURL:         originalURL,
 			MediaURL:            item.MediaURL,
 			PlaybackURL:         item.PlaybackURL,

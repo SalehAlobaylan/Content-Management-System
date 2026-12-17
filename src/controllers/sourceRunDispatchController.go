@@ -383,6 +383,12 @@ func requireAggregationSourceRunPrincipal(c *gin.Context) bool {
 func dispatchClaimResponse(claim supply.DispatchClaim) gin.H {
 	settings := map[string]any{}
 	_ = json.Unmarshal(claim.Source.APIConfig, &settings)
+	if claim.Source.NormalizationMode != nil && *claim.Source.NormalizationMode != "" {
+		settings["normalization_mode"] = *claim.Source.NormalizationMode
+	}
+	if claim.Source.IsVerifiedOfficial {
+		settings["is_verified_official"] = true
+	}
 	metadata := map[string]any{}
 	_ = json.Unmarshal(claim.Request.Metadata, &metadata)
 	url, _ := extractSourceRunURL(claim.Source)

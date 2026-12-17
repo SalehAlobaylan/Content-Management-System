@@ -21,14 +21,14 @@ import (
 // exists, so behaviour is unchanged out of the box.
 
 type suggestionCandidate struct {
-	Name          string                   `json:"name"`
-	Type          string                   `json:"type"`
-	FeedURL       string                   `json:"feed_url"`
-	SiteURL       *string                  `json:"site_url"`
-	ImageURL      *string                  `json:"image_url"`
-	Language      *string                  `json:"language"`
-	CanonicalKey  string                   `json:"canonical_key"`
-	Confidence    float64                  `json:"confidence"`
+	Name              string                   `json:"name"`
+	Type              string                   `json:"type"`
+	FeedURL           string                   `json:"feed_url"`
+	SiteURL           *string                  `json:"site_url"`
+	ImageURL          *string                  `json:"image_url"`
+	Language          *string                  `json:"language"`
+	CanonicalKey      string                   `json:"canonical_key"`
+	Confidence        float64                  `json:"confidence"`
 	Health            map[string]interface{}   `json:"health"`
 	SampleItems       []map[string]interface{} `json:"sample_items"`
 	DiscoveredVia     string                   `json:"discovered_via"`
@@ -80,12 +80,17 @@ func InternalCreateSourceSuggestions(c *gin.Context) {
 		feedSet[f] = struct{}{}
 	}
 
+	seenCanonical := make(map[string]struct{}, len(req.Candidates))
 	rows := make([]models.SourceSuggestion, 0, len(req.Candidates))
 	skipped := 0
 	for _, cand := range req.Candidates {
 		canonical := strings.TrimSpace(cand.CanonicalKey)
 		feedURL := strings.TrimSpace(cand.FeedURL)
 		if canonical == "" || feedURL == "" || cand.Confidence < cfg.MinConfidence {
+			skipped++
+			continue
+		}
+		if _, dup := seenCanonical[canonical]; dup {
 			skipped++
 			continue
 		}
@@ -98,13 +103,16 @@ func InternalCreateSourceSuggestions(c *gin.Context) {
 		if sourceType == "" {
 			sourceType = string(models.SourceTypeRSS)
 		}
-		// Plan 02 hard quarantine: short-form TikTok/Instagram accounts are
-		// never ingested as direct source suggestions.
-		if sourceType == "TIKTOK" || sourceType == "INSTAGRAM" {
+		discoveredVia := strings.TrimSpace(cand.DiscoveredVia)
+		// Plan 02 quarantine: short-form TikTok/Instagram accounts are blocked from
+		// generic/bridge discovery flows, and only accepted when explicitly audited
+		// by the dedicated Short-Form Creator Radar ("short-form-radar").
+		if (sourceType == "TIKTOK" || sourceType == "INSTAGRAM") && discoveredVia != "short-form-radar" {
 			skipped++
 			continue
 		}
 
+		seenCanonical[canonical] = struct{}{}
 		row := models.SourceSuggestion{
 			TenantID:          tenantID,
 			ProfileID:         profileID,
@@ -119,7 +127,7 @@ func InternalCreateSourceSuggestions(c *gin.Context) {
 			OutlierHitRate:    cand.OutlierHitRate,
 			BreakoutRatio:     cand.BreakoutRatio,
 			OutlierSampleSize: cand.OutlierSampleSize,
-			DiscoveredVia:     strings.TrimSpace(cand.DiscoveredVia),
+			DiscoveredVia:     discoveredVia,
 			Category:          models.DefaultCategoryForType(models.SourceType(sourceType)),
 			Status:            models.SuggestionStatusPending,
 		}
@@ -148,23 +156,90 @@ func InternalCreateSourceSuggestions(c *gin.Context) {
 	// down or there's no profile — rows still insert with a null score).
 	scoreSuggestionRows(db, tenantID, profileID, rows, cfg.DupThreshold, cfg.DupPenalty)
 
+	upserted := 0
 	if len(rows) > 0 {
-		// Upsert on (tenant_id, canonical_key). Refresh candidate data but do NOT
-		// touch status — so REJECTED/APPROVED rows stay out of the pending queue.
-		if err := db.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "tenant_id"}, {Name: "profile_id"}, {Name: "canonical_key"}},
-			DoUpdates: clause.AssignmentColumns([]string{
-				"name", "type", "feed_url", "site_url", "image_url", "language",
-				"confidence", "relevance_score", "health", "sample_items", "discovered_via", "category",
-				"outlier_hit_rate", "breakout_ratio", "outlier_sample_size", "bridge_provenance", "updated_at",
-			}),
-		}).Create(&rows).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upsert suggestions"})
-			return
+		if profileID == nil {
+			// PostgreSQL unique indexes treat NULL != NULL, so ON CONFLICT on
+			// (tenant_id, profile_id, canonical_key) does not match profileless
+			// suggestions (e.g. Short-Form Creator Radar). Deduplicate explicitly
+			// so repeat sweeps refresh PENDING rows without duplicating or
+			// reopening APPROVED/REJECTED creators.
+			keys := make([]string, 0, len(rows))
+			for _, r := range rows {
+				keys = append(keys, r.CanonicalKey)
+			}
+			var existing []models.SourceSuggestion
+			if err := db.Where("tenant_id = ? AND profile_id IS NULL AND canonical_key IN ?", tenantID, keys).
+				Find(&existing).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check existing suggestions"})
+				return
+			}
+			existingByKey := make(map[string]models.SourceSuggestion, len(existing))
+			for _, ex := range existing {
+				existingByKey[ex.CanonicalKey] = ex
+			}
+
+			toInsert := make([]models.SourceSuggestion, 0, len(rows))
+			for _, r := range rows {
+				if ex, found := existingByKey[r.CanonicalKey]; found {
+					if ex.Status != models.SuggestionStatusPending {
+						skipped++
+						continue
+					}
+					updates := map[string]interface{}{
+						"name":                r.Name,
+						"type":                r.Type,
+						"feed_url":            r.FeedURL,
+						"site_url":            r.SiteURL,
+						"image_url":           r.ImageURL,
+						"language":            r.Language,
+						"confidence":          r.Confidence,
+						"relevance_score":     r.RelevanceScore,
+						"health":              r.Health,
+						"sample_items":        r.SampleItems,
+						"discovered_via":      r.DiscoveredVia,
+						"category":            r.Category,
+						"outlier_hit_rate":    r.OutlierHitRate,
+						"breakout_ratio":      r.BreakoutRatio,
+						"outlier_sample_size": r.OutlierSampleSize,
+						"bridge_provenance":   r.BridgeProvenance,
+					}
+					if err := db.Model(&models.SourceSuggestion{}).Where("id = ?", ex.ID).Updates(updates).Error; err != nil {
+						c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update suggestion"})
+						return
+					}
+					upserted++
+				} else {
+					toInsert = append(toInsert, r)
+				}
+			}
+			if len(toInsert) > 0 {
+				if err := db.Create(&toInsert).Error; err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to insert suggestions"})
+					return
+				}
+				upserted += len(toInsert)
+			}
+		} else {
+			// Upsert on (tenant_id, profile_id, canonical_key). Refresh candidate
+			// data but do NOT touch status — so REJECTED/APPROVED rows stay out
+			// of the pending queue.
+			if err := db.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "tenant_id"}, {Name: "profile_id"}, {Name: "canonical_key"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"name", "type", "feed_url", "site_url", "image_url", "language",
+					"confidence", "relevance_score", "health", "sample_items", "discovered_via", "category",
+					"outlier_hit_rate", "breakout_ratio", "outlier_sample_size", "bridge_provenance", "updated_at",
+				}),
+			}).Create(&rows).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upsert suggestions"})
+				return
+			}
+			upserted = len(rows)
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{"upserted": len(rows), "skipped": skipped})
+	c.JSON(http.StatusOK, gin.H{"upserted": upserted, "skipped": skipped})
 }
 
 // InternalGetDiscoveryConfig handles GET /internal/discovery/config — the

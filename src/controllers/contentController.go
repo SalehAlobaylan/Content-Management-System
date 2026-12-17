@@ -10,34 +10,43 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
 // ContentItemResponse is the API response for a single content item
 type ContentItemResponse struct {
-	ID           uuid.UUID `json:"id"`
-	Type         string    `json:"type"`
-	Source       string    `json:"source"`
-	Title        string    `json:"title,omitempty"`
-	BodyText     string    `json:"body_text,omitempty"`
-	Excerpt      string    `json:"excerpt,omitempty"`
-	MediaURL     string    `json:"media_url,omitempty"`
-	ThumbnailURL string    `json:"thumbnail_url,omitempty"`
-	OriginalURL  string    `json:"original_url,omitempty"`
-	DurationSec  int       `json:"duration_sec,omitempty"`
-	Author       string    `json:"author,omitempty"`
-	SourceName   string    `json:"source_name,omitempty"`
-	TopicTags    []string  `json:"topic_tags,omitempty"`
-	LikeCount    int       `json:"like_count"`
-	CommentCount int       `json:"comment_count"`
-	ShareCount   int       `json:"share_count"`
-	ViewCount    int       `json:"view_count"`
-	PublishedAt  string    `json:"published_at,omitempty"`
-	CreatedAt    string    `json:"created_at"`
-	IsLiked      bool      `json:"is_liked"`
-	IsBookmarked bool      `json:"is_bookmarked"`
-	IsArchived   bool      `json:"is_archived"`
-	TranscriptID *string   `json:"transcript_id,omitempty"`
+	ID                        uuid.UUID      `json:"id"`
+	Type                      string         `json:"type"`
+	Format                    string         `json:"format,omitempty"`
+	Source                    string         `json:"source"`
+	Title                     string         `json:"title,omitempty"`
+	BodyText                  string         `json:"body_text,omitempty"`
+	Excerpt                   string         `json:"excerpt,omitempty"`
+	MediaURL                  string         `json:"media_url,omitempty"`
+	ThumbnailURL              string         `json:"thumbnail_url,omitempty"`
+	OriginalURL               string         `json:"original_url,omitempty"`
+	DurationSec               int            `json:"duration_sec,omitempty"`
+	Author                    string         `json:"author,omitempty"`
+	SourceName                string         `json:"source_name,omitempty"`
+	TopicTags                 []string       `json:"topic_tags,omitempty"`
+	SourceProvenance          datatypes.JSON `json:"source_provenance,omitempty"`
+	SlideGallery              datatypes.JSON `json:"slide_gallery,omitempty"`
+	CompanionAudioURL         *string        `json:"companion_audio_url,omitempty"`
+	CompanionAudioDurationSec *int           `json:"companion_audio_duration_sec,omitempty"`
+	IsVerifiedOfficialSource  bool           `json:"is_verified_official_source,omitempty"`
+	SynthesisMode             string         `json:"synthesis_mode,omitempty"`
+	StitchedPartManifest      datatypes.JSON `json:"stitched_part_manifest,omitempty"`
+	LikeCount                 int            `json:"like_count"`
+	CommentCount              int            `json:"comment_count"`
+	ShareCount                int            `json:"share_count"`
+	ViewCount                 int            `json:"view_count"`
+	PublishedAt               string         `json:"published_at,omitempty"`
+	CreatedAt                 string         `json:"created_at"`
+	IsLiked                   bool           `json:"is_liked"`
+	IsBookmarked              bool           `json:"is_bookmarked"`
+	IsArchived                bool           `json:"is_archived"`
+	TranscriptID              *string        `json:"transcript_id,omitempty"`
 }
 
 // publicContentQuery is the baseline visibility scope for UUID-addressable
@@ -154,19 +163,29 @@ func getSingleInteractionStatus(db *gorm.DB, contentID uuid.UUID, sessionID, use
 
 func mapToContentItemResponse(item models.ContentItem, isLiked, isBookmarked bool) ContentItemResponse {
 	response := ContentItemResponse{
-		ID:           item.PublicID,
-		Type:         string(item.Type),
-		Source:       string(item.Source),
-		LikeCount:    item.LikeCount,
-		CommentCount: item.CommentCount,
-		ShareCount:   item.ShareCount,
-		ViewCount:    item.ViewCount,
-		CreatedAt:    item.CreatedAt.Format("2006-01-02T15:04:05Z"),
-		IsLiked:      isLiked,
-		IsBookmarked: isBookmarked,
-		IsArchived:   item.Status == models.ContentStatusArchived || item.StorageState == models.StorageStateRecoverableDeleted,
+		ID:                        item.PublicID,
+		Type:                      string(item.Type),
+		Source:                    string(item.Source),
+		SourceProvenance:          item.SourceProvenance,
+		SlideGallery:              item.SlideGallery,
+		CompanionAudioURL:         item.CompanionAudioURL,
+		CompanionAudioDurationSec: item.CompanionAudioDurationSec,
+		IsVerifiedOfficialSource:  item.IsVerifiedOfficialSource,
+		SynthesisMode:             item.SynthesisMode,
+		StitchedPartManifest:      item.StitchedPartManifest,
+		LikeCount:                 item.LikeCount,
+		CommentCount:              item.CommentCount,
+		ShareCount:                item.ShareCount,
+		ViewCount:                 item.ViewCount,
+		CreatedAt:                 item.CreatedAt.Format("2006-01-02T15:04:05Z"),
+		IsLiked:                   isLiked,
+		IsBookmarked:              isBookmarked,
+		IsArchived:                item.Status == models.ContentStatusArchived || item.StorageState == models.StorageStateRecoverableDeleted,
 	}
 
+	if item.Format != nil {
+		response.Format = *item.Format
+	}
 	if item.Title != nil {
 		response.Title = *item.Title
 	}

@@ -448,7 +448,7 @@ func CheckTenantSpendAllowance(db *gorm.DB, tenant, class string, estimated floa
 		a["reason"] = "governor_disabled"
 		return a
 	}
-	if class != "llm" {
+	if class != "llm" && class != "external_data" {
 		a["reason"] = "owner_delegated"
 		return a
 	}
@@ -599,8 +599,8 @@ func UpsertAISpendBudget(c *gin.Context) {
 	}
 	var scope string
 	_ = json.Unmarshal(raw["scope"], &scope)
-	if scope != "platform" && scope != "class:llm" && !(strings.HasPrefix(scope, "system:") && len(scope) > 7 && len(scope) <= 96) {
-		c.JSON(400, gin.H{"error": "scope must be platform, class:llm or system:<name>; STT is owner managed"})
+	if scope != "platform" && scope != "class:llm" && scope != "class:external_data" && !(strings.HasPrefix(scope, "system:") && len(scope) > 7 && len(scope) <= 96) {
+		c.JSON(400, gin.H{"error": "scope must be platform, class:llm, class:external_data or system:<name>; STT is owner managed"})
 		return
 	}
 	var b models.AISpendBudget

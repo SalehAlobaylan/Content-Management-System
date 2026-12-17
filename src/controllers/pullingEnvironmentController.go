@@ -100,13 +100,15 @@ func ResolvePullingRoute(
 ) PullingRouteInfo {
 	st := strings.ToUpper(strings.TrimSpace(sourceType))
 	meta := map[string]struct{ label, category, defaultCap string }{
-		"RSS":      {"RSS Feed", "news", ""},
-		"WEBSITE":  {"Website", "news", "web.extract"},
-		"PODCAST":  {"Podcast RSS", "media", ""},
-		"YOUTUBE":  {"YouTube", "media", "youtube.channel_videos"},
-		"TWITTER":  {"Twitter / X", "news", "x.user_tweets"},
-		"TELEGRAM": {"Telegram", "dual", "telegram.channel_posts"},
-		"REDDIT":   {"Reddit", "news", "reddit.subreddit_posts"},
+		"RSS":       {"RSS Feed", "news", ""},
+		"WEBSITE":   {"Website", "news", "web.extract"},
+		"PODCAST":   {"Podcast RSS", "media", ""},
+		"YOUTUBE":   {"YouTube", "media", "youtube.channel_videos"},
+		"TWITTER":   {"Twitter / X", "news", "x.user_tweets"},
+		"TELEGRAM":  {"Telegram", "dual", "telegram.channel_posts"},
+		"REDDIT":    {"Reddit", "news", "reddit.subreddit_posts"},
+		"TIKTOK":    {"TikTok", "dual", "tiktok.profile_videos"},
+		"INSTAGRAM": {"Instagram", "dual", "instagram.reels"},
 	}[st]
 
 	monidCap := cap.MonidCapability
@@ -162,22 +164,6 @@ func ResolvePullingRoute(
 			info.PrimaryOriginLabel = "Scrapling (Enrichment)"
 			info.FallbackChain = append(info.FallbackChain, "Tier 0: Scrapling (Enrichment)")
 		}
-		if tier1 {
-			info.FallbackChain = append(info.FallbackChain, "Tier 1: Monid Free")
-			if !info.Ready {
-				info.Ready = true
-				info.PrimaryOriginCode = "monid_t1_free"
-				info.PrimaryOriginLabel = "Monid Tier 1 (Free)"
-			}
-		}
-		if tier2 {
-			info.FallbackChain = append(info.FallbackChain, "Tier 2: Monid Paid")
-			if !info.Ready {
-				info.Ready = true
-				info.PrimaryOriginCode = "monid_t2_paid"
-				info.PrimaryOriginLabel = "Monid Tier 2 (Paid)"
-			}
-		}
 		if !info.Ready {
 			info.PrimaryOriginCode = "not_configured"
 			info.PrimaryOriginLabel = "Not Configured"
@@ -194,14 +180,6 @@ func ResolvePullingRoute(
 			info.PrimaryOriginCode = "enrichment"
 			info.PrimaryOriginLabel = "Enrichment X Scraper"
 			info.FallbackChain = append(info.FallbackChain, "Tier 0: Enrichment X Scraper")
-		}
-		if tier1 {
-			info.FallbackChain = append(info.FallbackChain, "Tier 1: Monid Free")
-			if !info.Ready {
-				info.Ready = true
-				info.PrimaryOriginCode = "monid_t1_free"
-				info.PrimaryOriginLabel = "Monid Tier 1 (Free)"
-			}
 		}
 		if tier2 {
 			info.FallbackChain = append(info.FallbackChain, "Tier 2: Monid Paid")
@@ -223,16 +201,8 @@ func ResolvePullingRoute(
 			info.PrimaryOriginLabel = "Telegram MTProto"
 			info.FallbackChain = append(info.FallbackChain, "Tier 0: Telegram MTProto")
 		}
-		if tier1 {
-			info.FallbackChain = append(info.FallbackChain, "Tier 1: Monid Free")
-			if !info.Ready {
-				info.Ready = true
-				info.PrimaryOriginCode = "monid_t1_free"
-				info.PrimaryOriginLabel = "Monid Tier 1 (Free)"
-			}
-		}
 		if tier2 {
-			info.FallbackChain = append(info.FallbackChain, "Tier 2: Monid Paid")
+			info.FallbackChain = append(info.FallbackChain, "Tier 2: Monid Paid (text)")
 			if !info.Ready {
 				info.Ready = true
 				info.PrimaryOriginCode = "monid_t2_paid"
@@ -259,6 +229,22 @@ func ResolvePullingRoute(
 				info.PrimaryOriginLabel = "Monid Tier 1 (Free)"
 			}
 		}
+		if !info.Ready {
+			info.PrimaryOriginCode = "not_configured"
+			info.PrimaryOriginLabel = "Needs Monid T1 or OAuth"
+			if !monidConfigured {
+				info.BlockerReason = "monid_key_missing"
+			} else {
+				info.BlockerReason = "enable_monid_tier1_for_reddit"
+			}
+		}
+	case "TIKTOK", "INSTAGRAM":
+		if tier1 && st == "INSTAGRAM" {
+			info.FallbackChain = append(info.FallbackChain, "Tier 1: Monid Free (sft)")
+			info.Ready = true
+			info.PrimaryOriginCode = "monid_t1_free"
+			info.PrimaryOriginLabel = "Monid Tier 1 (Free)"
+		}
 		if tier2 {
 			info.FallbackChain = append(info.FallbackChain, "Tier 2: Monid Paid")
 			if !info.Ready {
@@ -269,11 +255,11 @@ func ResolvePullingRoute(
 		}
 		if !info.Ready {
 			info.PrimaryOriginCode = "not_configured"
-			info.PrimaryOriginLabel = "Needs Monid T1 or OAuth"
+			info.PrimaryOriginLabel = "Needs Monid"
 			if !monidConfigured {
 				info.BlockerReason = "monid_key_missing"
 			} else {
-				info.BlockerReason = "enable_monid_tier1_for_reddit"
+				info.BlockerReason = "enable_monid_for_" + strings.ToLower(st)
 			}
 		}
 	default:
@@ -330,7 +316,7 @@ func GetSourcesPullingEnvironment(c *gin.Context) {
 		}
 	}
 
-	order := []string{"RSS", "WEBSITE", "REDDIT", "TWITTER", "TELEGRAM", "YOUTUBE", "PODCAST"}
+	order := []string{"RSS", "WEBSITE", "REDDIT", "TWITTER", "TELEGRAM", "YOUTUBE", "PODCAST", "TIKTOK", "INSTAGRAM"}
 	routes := make([]PullingRouteInfo, 0, len(order))
 	for _, st := range order {
 		capInfo := caps.Providers[st]
@@ -346,6 +332,10 @@ func GetSourcesPullingEnvironment(c *gin.Context) {
 			defaultCap = "telegram.channel_posts"
 		case "YOUTUBE":
 			defaultCap = "youtube.channel_videos"
+		case "TIKTOK":
+			defaultCap = "tiktok.profile_videos"
+		case "INSTAGRAM":
+			defaultCap = "instagram.reels"
 		}
 		capKey := firstNonEmpty(capInfo.MonidCapability, defaultCap)
 		var pol *models.ExternalProviderPolicy
@@ -376,13 +366,13 @@ func GetSourcesPullingEnvironment(c *gin.Context) {
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
-		"environment":     os.Getenv("WAHB_ENVIRONMENT_ID"),
-		"tenant_id":       principal.TenantID,
+		"environment":      os.Getenv("WAHB_ENVIRONMENT_ID"),
+		"tenant_id":        principal.TenantID,
 		"monid_configured": caps.MonidConfigured,
-		"scheduler_ready": supply.SourceRunSchedulerHealthy(now),
-		"budget":          budget,
-		"routes":          routes,
-		"checked_at":      now.Format(time.RFC3339),
+		"scheduler_ready":  supply.SourceRunSchedulerHealthy(now),
+		"budget":           budget,
+		"routes":           routes,
+		"checked_at":       now.Format(time.RFC3339),
 	})
 }
 

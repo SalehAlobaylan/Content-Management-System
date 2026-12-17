@@ -25,9 +25,13 @@ var SupportedExternalCapabilities = []string{
 	"news.web_search",
 	"web.extract",
 	"tiktok.search",
+	"tiktok.profile_videos",
 	"tiktok.transcript",
 	"tiktok.comments",
 	"instagram.profile_posts",
+	"instagram.reels",
+	"instagram.reel_transcript",
+	"instagram.audio_reels",
 }
 
 func IsValidExternalCapability(capability string) bool {

@@ -33,7 +33,7 @@ import (
 // "any source".
 var validSourceTypes = map[string]bool{
 	"RSS": true, "WEBSITE": true, "TELEGRAM": true, "PODCAST": true,
-	"YOUTUBE": true, "UPLOAD": true, "MANUAL": true,
+	"YOUTUBE": true, "TIKTOK": true, "INSTAGRAM": true, "UPLOAD": true, "MANUAL": true,
 }
 
 // validOutputContainers — extension names accepted in the output_container

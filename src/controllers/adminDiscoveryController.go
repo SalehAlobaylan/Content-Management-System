@@ -425,6 +425,27 @@ func ListSourceSuggestions(c *gin.Context) {
 	if cat := strings.TrimSpace(c.Query("category")); cat != "" && !strings.EqualFold(cat, "all") {
 		query = query.Where("category = ?", strings.ToLower(cat))
 	}
+	// Optional comma-separated source type filter (e.g. ?type=TIKTOK,INSTAGRAM)
+	// so the Short-Form Creator Radar fetches only short-form creator suggestions.
+	// When ?type= is omitted, exclude TIKTOK/INSTAGRAM so short-form creator
+	// suggestions stay isolated from the News & Pods Feeds Finding queues.
+	rawTypes := strings.TrimSpace(c.Query("type"))
+	if rawTypes != "" && !strings.EqualFold(rawTypes, "all") {
+		parts := strings.Split(rawTypes, ",")
+		types := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.ToUpper(strings.TrimSpace(part)); trimmed != "" {
+				types = append(types, trimmed)
+			}
+		}
+		if len(types) == 1 {
+			query = query.Where("type = ?", types[0])
+		} else if len(types) > 1 {
+			query = query.Where("type IN ?", types)
+		}
+	} else if rawTypes == "" {
+		query = query.Where("type NOT IN ?", []string{string(models.SourceTypeTikTok), string(models.SourceTypeInstagram)})
+	}
 
 	var total int64
 	query.Count(&total)
@@ -458,16 +479,25 @@ func ApproveSuggestion(c *gin.Context) {
 		return
 	}
 
+	var req struct {
+		NormalizationMode *string `json:"normalization_mode,omitempty"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
 	var suggestion models.SourceSuggestion
 	if err := db.Where("public_id = ? AND tenant_id = ?", id, principal.TenantID).First(&suggestion).Error; err != nil {
 		c.JSON(http.StatusNotFound, authErrorResponse{Message: "Suggestion not found", Code: "NOT_FOUND"})
 		return
 	}
 
-	source, err := approveSuggestionTx(db, principal.TenantID, &suggestion)
+	source, err := approveSuggestionTxWithMode(db, principal.TenantID, &suggestion, req.NormalizationMode)
 	if err != nil {
 		if errors.Is(err, errSuggestionNotApprovable) {
-			c.JSON(http.StatusUnprocessableEntity, authErrorResponse{Message: err.Error(), Code: "SUGGESTION_NOT_APPROVABLE"})
+			code := "SUGGESTION_NOT_APPROVABLE"
+			if models.IsShortFormSourceType(suggestion.Type) {
+				code = "NORMALIZATION_MODE_REQUIRED"
+			}
+			c.JSON(http.StatusUnprocessableEntity, authErrorResponse{Message: err.Error(), Code: code})
 			return
 		}
 		if lifecycle.IsConflict(err) || lifecycle.IsIntakePaused(err) {
@@ -525,7 +555,8 @@ func RejectSuggestion(c *gin.Context) {
 }
 
 type bulkSuggestionRequest struct {
-	IDs []string `json:"ids"`
+	IDs               []string `json:"ids"`
+	NormalizationMode *string  `json:"normalization_mode,omitempty"`
 }
 
 type bulkSuggestionResult struct {
@@ -563,7 +594,7 @@ func BulkApproveSuggestions(c *gin.Context) {
 			resp.Failed = append(resp.Failed, bulkSuggestionResult{ID: raw, Message: "not found"})
 			continue
 		}
-		if _, err := approveSuggestionTx(db, principal.TenantID, &suggestion); err != nil {
+		if _, err := approveSuggestionTxWithMode(db, principal.TenantID, &suggestion, req.NormalizationMode); err != nil {
 			resp.Failed = append(resp.Failed, bulkSuggestionResult{ID: raw, Message: err.Error()})
 			continue
 		}
@@ -1103,6 +1134,91 @@ func ImportYouTubeLinks(c *gin.Context) {
 		audit = "failure"
 	}
 	writeDiscoveryAudit(db, principal, "discovery.import_youtube_links", profileID, audit, "")
+	c.Data(status, "application/json", body)
+}
+
+// RunShortFormDiscovery handles POST /admin/discovery/short-form/run —
+// triggers an on-demand Short-Form Creator Radar sweep (TikTok & Instagram)
+// via Aggregation, passing existing/rejected creator keys so Stage 2 skips
+// them before spending any audit calls.
+func RunShortFormDiscovery(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	db := c.MustGet("db").(*gorm.DB)
+
+	var req struct {
+		Topics      []string `json:"topics"`
+		Languages   []string `json:"languages"`
+		Platforms   []string `json:"platforms"`
+		MaxCreators int      `json:"max_creators"`
+		MaxAudits   int      `json:"max_audits"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Invalid request body", Code: "INVALID_BODY"})
+		return
+	}
+
+	topics := make([]string, 0, len(req.Topics))
+	for _, t := range req.Topics {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			topics = append(topics, trimmed)
+			if len(topics) >= 6 {
+				break
+			}
+		}
+	}
+	if len(topics) == 0 {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "At least one topic keyword is required", Code: "TOPICS_REQUIRED"})
+		return
+	}
+
+	aggregationBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AGGREGATION_BASE_URL")), "/")
+	if aggregationBaseURL == "" {
+		c.JSON(http.StatusServiceUnavailable, authErrorResponse{Message: "Aggregation service URL is not configured", Code: "AGGREGATION_NOT_CONFIGURED"})
+		return
+	}
+
+	// Collect existing short-form source feed URLs and rejected/approved suggestion
+	// canonical keys so Stage 2 can skip them zero-cost before auditing.
+	existingKeys := make([]string, 0, 32)
+	var existingSources []models.ContentSource
+	db.Where("tenant_id = ? AND type IN ?", principal.TenantID, []string{"TIKTOK", "INSTAGRAM"}).Find(&existingSources)
+	for _, src := range existingSources {
+		if src.FeedURL != nil && strings.TrimSpace(*src.FeedURL) != "" {
+			existingKeys = append(existingKeys, strings.TrimSpace(*src.FeedURL))
+		}
+		if strings.TrimSpace(src.Name) != "" {
+			existingKeys = append(existingKeys, strings.TrimSpace(src.Name))
+		}
+	}
+	var knownSuggestions []string
+	db.Model(&models.SourceSuggestion{}).
+		Where("tenant_id = ? AND type IN ? AND status IN ?", principal.TenantID, []string{"TIKTOK", "INSTAGRAM"}, []string{models.SuggestionStatusRejected, models.SuggestionStatusApproved}).
+		Pluck("canonical_key", &knownSuggestions)
+	existingKeys = append(existingKeys, knownSuggestions...)
+
+	payload := map[string]interface{}{
+		"topics":       topics,
+		"languages":    req.Languages,
+		"platforms":    req.Platforms,
+		"maxCreators":  req.MaxCreators,
+		"maxAudits":    req.MaxAudits,
+		"tenantId":     principal.TenantID,
+		"existingKeys": existingKeys,
+	}
+	body, status, err := proxyAggregationRequest(aggregationBaseURL, "/admin/discovery/short-form/run", c.GetHeader("Authorization"), payload)
+	if err != nil {
+		writeDiscoveryAudit(db, principal, "discovery.short_form_radar", strings.Join(topics, ","), "failure", err.Error())
+		c.JSON(http.StatusBadGateway, authErrorResponse{Message: "Aggregation request failed: " + err.Error(), Code: "AGGREGATION_FAILED"})
+		return
+	}
+	audit := "success"
+	if status >= http.StatusBadRequest {
+		audit = "failure"
+	}
+	writeDiscoveryAudit(db, principal, "discovery.short_form_radar", strings.Join(topics, ","), audit, "")
 	c.Data(status, "application/json", body)
 }
 
@@ -1730,16 +1846,27 @@ func mapMediaSourceRecentItemResponse(item models.ContentItem) mediaSourceRecent
 
 var errSuggestionNotApprovable = errors.New("suggestion_not_approvable")
 
-// validateSuggestionApprovable enforces Plan 02 hard quarantines:
-//  1. Short-form TikTok/Instagram accounts may never become ContentSources.
+// validateSuggestionApprovable enforces Plan 02 & Short-Form Normalization quarantines:
+//  1. Short-form TikTok/Instagram accounts require a valid normalization_mode to be approved.
 //  2. Unresolvable Spotify-only shows (playback_acquirable=false) cannot be approved.
 func validateSuggestionApprovable(suggestion *models.SourceSuggestion) error {
+	return validateSuggestionApprovableWithMode(suggestion, nil)
+}
+
+func validateSuggestionApprovableWithMode(suggestion *models.SourceSuggestion, normalizationMode *string) error {
 	if suggestion == nil {
 		return fmt.Errorf("%w: suggestion is nil", errSuggestionNotApprovable)
 	}
-	switch strings.ToUpper(strings.TrimSpace(string(suggestion.Type))) {
-	case "TIKTOK", "INSTAGRAM":
-		return fmt.Errorf("%w: short-form %s accounts cannot be approved as direct sources; resolve to parent YouTube/podcast first", errSuggestionNotApprovable, suggestion.Type)
+	if models.IsShortFormSourceType(suggestion.Type) {
+		if normalizationMode == nil || strings.TrimSpace(*normalizationMode) == "" {
+			return fmt.Errorf("%w: short-form %s accounts require a valid normalization_mode to be approved", errSuggestionNotApprovable, suggestion.Type)
+		}
+		// Accept case-insensitive modes ("AUTO_ROUTE") to match
+		// resolveSourceNormalizationMode, which normalizes before validating.
+		mode := strings.ToLower(strings.TrimSpace(*normalizationMode))
+		if !models.IsValidNormalizationMode(mode) {
+			return fmt.Errorf("%w: invalid normalization_mode %q for %s suggestion", errSuggestionNotApprovable, *normalizationMode, suggestion.Type)
+		}
 	}
 	if len(suggestion.Health) > 0 {
 		var h struct {
@@ -1800,8 +1927,17 @@ func buildMediaInitialBackfillSettings(cfg models.DiscoveryConfig) map[string]in
 // approveSuggestionTx creates (or links to an existing) ContentSource from a
 // suggestion, idempotently, and marks the suggestion APPROVED.
 func approveSuggestionTx(db *gorm.DB, tenantID string, suggestion *models.SourceSuggestion) (*models.ContentSource, error) {
-	if err := validateSuggestionApprovable(suggestion); err != nil {
+	return approveSuggestionTxWithMode(db, tenantID, suggestion, nil)
+}
+
+func approveSuggestionTxWithMode(db *gorm.DB, tenantID string, suggestion *models.SourceSuggestion, normalizationMode *string) (*models.ContentSource, error) {
+	if err := validateSuggestionApprovableWithMode(suggestion, normalizationMode); err != nil {
 		return nil, err
+	}
+	var resolvedNormMode *string
+	if models.IsShortFormSourceType(suggestion.Type) && normalizationMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*normalizationMode))
+		resolvedNormMode = &mode
 	}
 	var result models.ContentSource
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -1890,6 +2026,7 @@ func approveSuggestionTx(db *gorm.DB, tenantID string, suggestion *models.Source
 			FeedURL:              &feedURL,
 			ImageURL:             suggestion.ImageURL,
 			APIConfig:            apiConfig,
+			NormalizationMode:    resolvedNormMode,
 			Metadata:             sourceMetadata,
 			IsActive:             true,
 			FetchIntervalMinutes: 60,

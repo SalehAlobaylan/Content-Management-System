@@ -965,6 +965,12 @@ func InternalClaimCirculationSources(c *gin.Context) {
 			}
 			settings := map[string]interface{}{}
 			_ = json.Unmarshal(source.APIConfig, &settings)
+			if source.NormalizationMode != nil && *source.NormalizationMode != "" {
+				settings["normalization_mode"] = *source.NormalizationMode
+			}
+			if source.IsVerifiedOfficial {
+				settings["is_verified_official"] = true
+			}
 			if isMediaCirculation && mediaMaxPerSource > 0 {
 				// The policy owns the bounded media intake. A source configuration
 				// cannot widen it through its provider settings, and the cycle

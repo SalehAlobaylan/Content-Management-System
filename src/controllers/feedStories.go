@@ -59,7 +59,8 @@ const (
 // across a 1000-row pool that's megabytes of wire transfer for nothing.
 const storyFeedColumns = "id, public_id, tenant_id, type, format, source, status, " +
 	"title, LEFT(body_text, 600) AS body_text, excerpt, author, source_name, " +
-	"thumbnail_url, duration_sec, topic_tags, story_id, transcript_id, source_feed_url, content_source_id, " +
+	"thumbnail_url, original_url, duration_sec, source_provenance, slide_gallery, companion_audio_url, companion_audio_duration_sec, is_verified_official_source, shared_audio_id, feed_visibility, " +
+	"topic_tags, story_id, transcript_id, source_feed_url, content_source_id, " +
 	"like_count, comment_count, share_count, view_count, news_retention_state, news_feed_role, " +
 	"news_representative_ordinal, published_at, created_at"
 
@@ -76,7 +77,7 @@ const topicMetaColumns = "id, public_id, tenant_id, label, article_count, " +
 // all (title/excerpt/body dominated the pool's wire size — display fields are
 // hydrated afterwards for just the page's stories). thumbnail_url/source_name
 // stay: the ranking engine reads them as quality/diversity signals.
-const storyScoreColumns = "public_id, tenant_id, type, source, status, story_id, " +
+const storyScoreColumns = "public_id, tenant_id, type, format, source, status, story_id, feed_visibility, " +
 	"topic_tags, transcript_id, duration_sec, source_name, thumbnail_url, " +
 	"like_count, comment_count, share_count, view_count, news_retention_state, news_feed_role, " +
 	"published_at, created_at"
@@ -93,19 +94,24 @@ type StoryMember struct {
 	Format string    `json:"format,omitempty"`
 	// Source (RSS/TELEGRAM/...) lets the UI distinguish a Telegram channel post
 	// (which ingests as format=ARTICLE) from an RSS article for honest badging.
-	Source         string    `json:"source,omitempty"`
-	Title          string    `json:"title,omitempty"`
-	Excerpt        string    `json:"excerpt,omitempty"`
-	BodyText       string    `json:"body_text,omitempty"`
-	Author         string    `json:"author,omitempty"`
-	SourceName     string    `json:"source_name,omitempty"`
-	ThumbnailURL   string    `json:"thumbnail_url,omitempty"`
-	SourceImageURL string    `json:"source_image_url,omitempty"`
-	PublishedAt    time.Time `json:"published_at"`
-	LikeCount      int       `json:"like_count"`
-	CommentCount   int       `json:"comment_count"`
-	ShareCount     int       `json:"share_count"`
-	ViewCount      int       `json:"view_count"`
+	Source                    string         `json:"source,omitempty"`
+	Title                     string         `json:"title,omitempty"`
+	Excerpt                   string         `json:"excerpt,omitempty"`
+	BodyText                  string         `json:"body_text,omitempty"`
+	Author                    string         `json:"author,omitempty"`
+	SourceName                string         `json:"source_name,omitempty"`
+	ThumbnailURL              string         `json:"thumbnail_url,omitempty"`
+	SourceImageURL            string         `json:"source_image_url,omitempty"`
+	SourceProvenance          datatypes.JSON `json:"source_provenance,omitempty"`
+	SlideGallery              datatypes.JSON `json:"slide_gallery,omitempty"`
+	CompanionAudioURL         string         `json:"companion_audio_url,omitempty"`
+	CompanionAudioDurationSec *int           `json:"companion_audio_duration_sec,omitempty"`
+	IsVerifiedOfficialSource  bool           `json:"is_verified_official_source,omitempty"`
+	PublishedAt               time.Time      `json:"published_at"`
+	LikeCount                 int            `json:"like_count"`
+	CommentCount              int            `json:"comment_count"`
+	ShareCount                int            `json:"share_count"`
+	ViewCount                 int            `json:"view_count"`
 }
 
 // StorySummary renders a story for a slide: headline + image from the
@@ -130,35 +136,54 @@ type StorySummary struct {
 	Category       string   `json:"category,omitempty"`
 	TopicTags      []string `json:"topic_tags,omitempty"`
 	Title          string   `json:"title,omitempty"`
-	Excerpt        string `json:"excerpt,omitempty"`
-	ThumbnailURL   string `json:"thumbnail_url,omitempty"`
-	SourceName     string `json:"source_name,omitempty"`
-	SourceImageURL string `json:"source_image_url,omitempty"`
+	Excerpt        string   `json:"excerpt,omitempty"`
+	ThumbnailURL   string   `json:"thumbnail_url,omitempty"`
+	SourceName     string   `json:"source_name,omitempty"`
+	SourceImageURL string   `json:"source_image_url,omitempty"`
 	// Format + Source of the LEAD member, so a related-story card badges by its
-	// lead post's real type (article/tweet/comment) and detects Telegram leads.
-	Format      string    `json:"format,omitempty"`
-	Source      string    `json:"source,omitempty"`
-	PublishedAt time.Time `json:"published_at"`
-	MemberCount int       `json:"member_count"`
+	// lead post's real type (article/tweet/comment/dispatch) and detects Telegram leads.
+	Format                    string         `json:"format,omitempty"`
+	Source                    string         `json:"source,omitempty"`
+	SourceProvenance          datatypes.JSON `json:"source_provenance,omitempty"`
+	SlideGallery              datatypes.JSON `json:"slide_gallery,omitempty"`
+	CompanionAudioURL         string         `json:"companion_audio_url,omitempty"`
+	CompanionAudioDurationSec *int           `json:"companion_audio_duration_sec,omitempty"`
+	IsVerifiedOfficialSource  bool           `json:"is_verified_official_source,omitempty"`
+	PublishedAt               time.Time      `json:"published_at"`
+	MemberCount               int            `json:"member_count"`
 	// SourceCount is the number of DISTINCT sources among the story's hydrated
 	// members — the Radar-style "covered by N sources" signal. Computed for
 	// the featured story only (related cards show member_count); 0 = not
 	// computed.
-	SourceCount  int `json:"source_count,omitempty"`
-	LikeCount    int `json:"like_count"`
-	CommentCount int `json:"comment_count"`
-	ShareCount   int `json:"share_count"`
-	ViewCount    int `json:"view_count"`
+	SourceCount       int `json:"source_count,omitempty"`
+	PerspectivesCount int `json:"perspectives_count,omitempty"`
+	LikeCount         int `json:"like_count"`
+	CommentCount      int `json:"comment_count"`
+	ShareCount        int `json:"share_count"`
+	ViewCount         int `json:"view_count"`
 	// Interaction state is hydrated at serve time, after a cached slide has
 	// been selected. It must never become part of the shared story snapshot.
 	IsLiked      bool `json:"is_liked"`
 	IsBookmarked bool `json:"is_bookmarked"`
 }
 
+// StoryPerspective represents a creator reaction attached beneath an active News story.
+type StoryPerspective struct {
+	ID                 uuid.UUID `json:"id"`
+	Platform           string    `json:"platform"`
+	CreatorHandle      string    `json:"creator_handle,omitempty"`
+	CreatorDisplayName string    `json:"creator_display_name,omitempty"`
+	StanceSummary      string    `json:"stance_summary"`
+	SharedAudioID      string    `json:"shared_audio_id,omitempty"`
+	OriginalURL        string    `json:"original_url,omitempty"`
+	PublishedAt        time.Time `json:"published_at"`
+}
+
 // StoryFeatured is the featured story of a slide: its summary plus its members.
 type StoryFeatured struct {
 	StorySummary
-	Members []StoryMember `json:"members"`
+	Members      []StoryMember      `json:"members"`
+	Perspectives []StoryPerspective `json:"perspectives,omitempty"`
 }
 
 // StorySlide = 1 featured story + up to 3 related stories.
@@ -235,6 +260,7 @@ func assembleStoryNewsFeed(
 	membersQuery := db.Model(&models.ContentItem{}).Select(storyScoreColumns).
 		Where("tenant_id = ? AND type = ? AND status = ? AND story_id IS NOT NULL",
 			tenantID, models.ContentTypeNews, models.ContentStatusReady).
+		Where("COALESCE(feed_visibility, 'visible') = 'visible'").
 		Where(newsRetentionFeedPredicate).
 		Where("COALESCE(published_at, created_at) > ?", windowStart).
 		Order("COALESCE(published_at, created_at) DESC").
@@ -321,6 +347,17 @@ func assembleStoryNewsFeed(
 				break
 			}
 		}
+	}
+
+	perspectivesPolicy := loadStoryPerspectivesPolicy(db, tenantID)
+	if !perspectivesPolicy.AllowStandaloneStory {
+		nonOrphan := make([]*storyAgg, 0, len(order))
+		for _, a := range order {
+			if hasNonReactionMember(a.members) {
+				nonOrphan = append(nonOrphan, a)
+			}
+		}
+		order = nonOrphan
 	}
 
 	// 3. Rank stories by COVERAGE-AWARE momentum. Aggregation is the product:
@@ -507,7 +544,7 @@ func assembleStoryNewsFeed(
 		maxHydrate = 500
 	}
 	var pageMembers []models.ContentItem
-	pageMemberQuery := applyActiveGenerationMembership(db, db.Model(&models.ContentItem{}).Where("tenant_id = ? AND type = ? AND status = ? AND story_id IN ?", tenantID, models.ContentTypeNews, models.ContentStatusReady, pageStoryIDs).Where(newsRetentionFeedPredicate).Where("COALESCE(published_at, created_at) > ?", windowStart), tenantID, "news", "story", "content_items.story_id")
+	pageMemberQuery := applyActiveGenerationMembership(db, db.Model(&models.ContentItem{}).Where("tenant_id = ? AND type = ? AND status = ? AND story_id IN ?", tenantID, models.ContentTypeNews, models.ContentStatusReady, pageStoryIDs).Where("COALESCE(feed_visibility, 'visible') = 'visible'").Where(newsRetentionFeedPredicate).Where("COALESCE(published_at, created_at) > ?", windowStart), tenantID, "news", "story", "content_items.story_id")
 	pageMemberQuery = applyActiveGenerationMembership(db, pageMemberQuery, tenantID, "news", "news_item", "content_items.public_id")
 	if err := pageMemberQuery.Select(storyFeedColumns).Order("COALESCE(published_at, created_at) DESC").Limit(maxHydrate).Find(&pageMembers).Error; err != nil {
 		return nil, nil, err
@@ -554,7 +591,7 @@ func assembleStoryNewsFeed(
 		if len(storyMembers) == 0 {
 			storyMembers = ag.members
 		}
-		slides[i] = StorySlide{SlideID: uuid.New(), Featured: buildStoryFeatured(topic, ag, storyMembers, sourceImageByFeedURL)}
+		slides[i] = StorySlide{SlideID: uuid.New(), Featured: buildStoryFeatured(topic, ag, storyMembers, sourceImageByFeedURL, perspectivesPolicy)}
 		for _, id := range relatedIDs[ag.storyID] {
 			if pageIDs[id] {
 				continue
@@ -610,14 +647,22 @@ func assembleStoryNewsFeed(
 }
 
 // editorialLeadPriority protects News hero headlines/images: verified
-// journalistic ARTICLE members always outrank COMMENT members when selecting
-// the story lead, while still allowing COMMENT to lead when no ARTICLE exists.
+// journalistic ARTICLE members (and DISPATCH items from verified official
+// accounts) outrank regular DISPATCH/CAROUSEL/TWEET items, which in turn
+// outrank REACTION/COMMENT items.
 func editorialLeadPriority(item models.ContentItem) int {
 	format := strings.ToUpper(strings.TrimSpace(derefStr(item.Format)))
 	switch format {
 	case "", string(models.ContentFormatArticle):
 		return 0
-	case string(models.ContentFormatComment):
+	case string(models.ContentFormatDispatch):
+		if item.IsVerifiedOfficialSource {
+			return 0
+		}
+		return 1
+	case string(models.ContentFormatCarousel):
+		return 1
+	case string(models.ContentFormatReaction), string(models.ContentFormatComment):
 		return 2
 	default:
 		return 1
@@ -745,15 +790,153 @@ func diversifyStoryOrder(order []*storyAgg, topicByID map[uuid.UUID]models.Story
 	return reordered
 }
 
-func buildStoryFeatured(topic models.Story, ag *storyAgg, members []models.ContentItem, sourceImageByFeedURL map[string]string) StoryFeatured {
+func isReactionItem(m models.ContentItem) bool {
+	return strings.EqualFold(strings.TrimSpace(derefStr(m.Format)), string(models.ContentFormatReaction))
+}
+
+func hasNonReactionMember(members []models.ContentItem) bool {
+	for _, m := range members {
+		if !isReactionItem(m) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractProvenanceField(raw datatypes.JSON, key string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return ""
+	}
+	if v, ok := obj[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func normalizedCreatorHandle(m models.ContentItem) string {
+	for _, raw := range []string{
+		extractProvenanceField(m.SourceProvenance, "creator_handle"),
+		derefStr(m.Author),
+		derefStr(m.SourceName),
+	} {
+		clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "@"))
+		if clean != "" {
+			return clean
+		}
+	}
+	return ""
+}
+
+func extractCreatorDisplayName(m models.ContentItem) string {
+	for _, raw := range []string{
+		extractProvenanceField(m.SourceProvenance, "creator_display_name"),
+		derefStr(m.Author),
+		derefStr(m.SourceName),
+	} {
+		if s := strings.TrimSpace(raw); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func perspectiveStanceSummary(m models.ContentItem) string {
+	for _, raw := range []string{derefStr(m.Excerpt), derefStr(m.Title), derefStr(m.BodyText)} {
+		s := strings.TrimSpace(raw)
+		if s != "" {
+			runes := []rune(s)
+			if len(runes) > 280 {
+				return strings.TrimSpace(string(runes[:280])) + "…"
+			}
+			return s
+		}
+	}
+	return ""
+}
+
+// selectStoryPerspectives filters REACTION members, ranks by engagement, enforces
+// the anti-astroturf per-creator cap, and bounds the total perspectives per story.
+func selectStoryPerspectives(members []models.ContentItem, policy models.StoryPerspectivesPolicy) []StoryPerspective {
+	maxTotal := policy.MaxReactionsPerStory
+	if maxTotal <= 0 {
+		maxTotal = 5
+	}
+	maxPerCreator := policy.MaxPerCreatorPerStory
+	if maxPerCreator <= 0 {
+		maxPerCreator = 1
+	}
+	reactions := make([]models.ContentItem, 0)
+	for _, m := range members {
+		if isReactionItem(m) {
+			reactions = append(reactions, m)
+		}
+	}
+	if len(reactions) == 0 {
+		return nil
+	}
+	sort.SliceStable(reactions, func(i, j int) bool {
+		si, sj := engagementScore(reactions[i]), engagementScore(reactions[j])
+		if si != sj {
+			return si > sj
+		}
+		return itemTime(reactions[i]).After(itemTime(reactions[j]))
+	})
+	perCreator := make(map[string]int, len(reactions))
+	out := make([]StoryPerspective, 0, min(len(reactions), maxTotal))
+	for _, r := range reactions {
+		if len(out) >= maxTotal {
+			break
+		}
+		handle := normalizedCreatorHandle(r)
+		creatorKey := handle
+		if creatorKey == "" {
+			creatorKey = r.PublicID.String()
+		}
+		if perCreator[creatorKey] >= maxPerCreator {
+			continue
+		}
+		perCreator[creatorKey]++
+		platform := extractProvenanceField(r.SourceProvenance, "platform")
+		if platform == "" {
+			platform = strings.ToLower(string(r.Source))
+		}
+		out = append(out, StoryPerspective{
+			ID:                 r.PublicID,
+			Platform:           platform,
+			CreatorHandle:      handle,
+			CreatorDisplayName: extractCreatorDisplayName(r),
+			StanceSummary:      perspectiveStanceSummary(r),
+			SharedAudioID:      derefStr(r.SharedAudioID),
+			OriginalURL:        derefStr(r.OriginalURL),
+			PublishedAt:        itemTime(r),
+		})
+	}
+	return out
+}
+
+func buildStoryFeatured(topic models.Story, ag *storyAgg, members []models.ContentItem, sourceImageByFeedURL map[string]string, perspectivesPolicy models.StoryPerspectivesPolicy) StoryFeatured {
 	// Newest-first members for display.
 	sort.SliceStable(members, func(i, j int) bool {
 		return itemTime(members[i]).After(itemTime(members[j]))
 	})
 
-	top := topMember(members)
+	primaryMembers := make([]models.ContentItem, 0, len(members))
+	for _, m := range members {
+		if !isReactionItem(m) {
+			primaryMembers = append(primaryMembers, m)
+		}
+	}
+	if len(primaryMembers) == 0 {
+		primaryMembers = members
+	}
+
+	top := topMember(primaryMembers)
 	if topic.NewsRetentionState != "full" {
-		for _, member := range members {
+		for _, member := range primaryMembers {
 			if derefStr(member.NewsFeedRole) == "lead" {
 				top = member
 				break
@@ -767,88 +950,100 @@ func buildStoryFeatured(topic models.Story, ag *storyAgg, members []models.Conte
 	if topic.NewsRetentionState != "full" && topic.RetainedMemberCount > 0 {
 		memberCount = topic.RetainedMemberCount
 	}
-	if memberCount < len(members) {
-		memberCount = len(members)
+	if memberCount < len(primaryMembers) {
+		memberCount = len(primaryMembers)
 	}
-	// Distinct sources among the visible members — the "covered by N sources"
+	// Distinct sources among the visible editorial members — the "covered by N sources"
 	// aggregation signal. Free: members are already in hand.
-	distinctSources := make(map[string]bool, len(members))
-	for _, m := range members {
+	distinctSources := make(map[string]bool, len(primaryMembers))
+	for _, m := range primaryMembers {
 		if s := derefStr(m.SourceName); s != "" {
 			distinctSources[s] = true
 		}
 	}
 	// Story image: prefer the lead member's own post image; if the lead has none,
-	// borrow a real image from ANY member that carries one (stories with an image
-	// are preferable, and the headline often differs from the member that shipped
-	// the photo). Empty when no member has an image — the UI then shows just a
-	// small source logo.
+	// borrow a real image from ANY editorial member that carries one.
 	storyImage := derefStr(top.ThumbnailURL)
 	if storyImage == "" {
-		for _, m := range members {
+		for _, m := range primaryMembers {
 			if mt := derefStr(m.ThumbnailURL); mt != "" {
 				storyImage = mt
 				break
 			}
 		}
 	}
+	var perspectives []StoryPerspective
+	if perspectivesPolicy.Enabled {
+		perspectives = selectStoryPerspectives(members, perspectivesPolicy)
+	}
 	summary := StorySummary{
-		StoryID:        ag.storyID,
-		LeadID:         top.PublicID,
-		Label:          topic.Label,
-		LastMemberAt:   ag.newest,
-		Lifecycle:      ag.lifecycle,
-		IsCarryover:    ag.carryover,
-		Reason:         ag.reason,
-		Summary:        derefStr(topic.Summary),
-		Bullets:        parseStoryBullets(topic.Bullets),
-		Category:       derefStr(topic.Category),
-		TopicTags:      []string(top.TopicTags),
-		Title:          derefStr(top.Title),
-		Excerpt:        derefStr(top.Excerpt),
-		ThumbnailURL:   storyImage,
-		SourceName:     derefStr(top.SourceName),
-		SourceImageURL: sourceImageForItem(top, sourceImageByFeedURL),
-		Format:         derefStr(top.Format),
-		Source:         string(top.Source),
-		PublishedAt:    itemTime(top),
-		MemberCount:    memberCount,
-		SourceCount:    len(distinctSources),
-		LikeCount:      top.LikeCount,
-		CommentCount:   top.CommentCount,
-		ShareCount:     top.ShareCount,
-		ViewCount:      top.ViewCount,
+		StoryID:                   ag.storyID,
+		LeadID:                    top.PublicID,
+		Label:                     topic.Label,
+		LastMemberAt:              ag.newest,
+		Lifecycle:                 ag.lifecycle,
+		IsCarryover:               ag.carryover,
+		Reason:                    ag.reason,
+		Summary:                   derefStr(topic.Summary),
+		Bullets:                   parseStoryBullets(topic.Bullets),
+		Category:                  derefStr(topic.Category),
+		TopicTags:                 []string(top.TopicTags),
+		Title:                     derefStr(top.Title),
+		Excerpt:                   derefStr(top.Excerpt),
+		ThumbnailURL:              storyImage,
+		SourceName:                derefStr(top.SourceName),
+		SourceImageURL:            sourceImageForItem(top, sourceImageByFeedURL),
+		Format:                    derefStr(top.Format),
+		Source:                    string(top.Source),
+		SourceProvenance:          top.SourceProvenance,
+		SlideGallery:              top.SlideGallery,
+		CompanionAudioURL:         derefStr(top.CompanionAudioURL),
+		CompanionAudioDurationSec: top.CompanionAudioDurationSec,
+		IsVerifiedOfficialSource:  top.IsVerifiedOfficialSource,
+		PublishedAt:               itemTime(top),
+		MemberCount:               memberCount,
+		SourceCount:               len(distinctSources),
+		PerspectivesCount:         len(perspectives),
+		LikeCount:                 top.LikeCount,
+		CommentCount:              top.CommentCount,
+		ShareCount:                top.ShareCount,
+		ViewCount:                 top.ViewCount,
 	}
 
-	limit := len(members)
+	limit := len(primaryMembers)
 	if limit > storyMaxMembers {
 		limit = storyMaxMembers
 	}
 	out := make([]StoryMember, 0, limit)
-	for _, m := range members[:limit] {
+	for _, m := range primaryMembers[:limit] {
 		out = append(out, mapStoryMember(m, sourceImageByFeedURL))
 	}
-	return StoryFeatured{StorySummary: summary, Members: out}
+	return StoryFeatured{StorySummary: summary, Members: out, Perspectives: perspectives}
 }
 
 func mapStoryMember(m models.ContentItem, sourceImageByFeedURL map[string]string) StoryMember {
 	return StoryMember{
-		ID:             m.PublicID,
-		Type:           string(m.Type),
-		Format:         derefStr(m.Format),
-		Source:         string(m.Source),
-		Title:          derefStr(m.Title),
-		Excerpt:        derefStr(m.Excerpt),
-		BodyText:       derefStr(m.BodyText),
-		Author:         derefStr(m.Author),
-		SourceName:     derefStr(m.SourceName),
-		ThumbnailURL:   derefStr(m.ThumbnailURL),
-		SourceImageURL: sourceImageForItem(m, sourceImageByFeedURL),
-		PublishedAt:    itemTime(m),
-		LikeCount:      m.LikeCount,
-		CommentCount:   m.CommentCount,
-		ShareCount:     m.ShareCount,
-		ViewCount:      m.ViewCount,
+		ID:                        m.PublicID,
+		Type:                      string(m.Type),
+		Format:                    derefStr(m.Format),
+		Source:                    string(m.Source),
+		Title:                     derefStr(m.Title),
+		Excerpt:                   derefStr(m.Excerpt),
+		BodyText:                  derefStr(m.BodyText),
+		Author:                    derefStr(m.Author),
+		SourceName:                derefStr(m.SourceName),
+		ThumbnailURL:              derefStr(m.ThumbnailURL),
+		SourceImageURL:            sourceImageForItem(m, sourceImageByFeedURL),
+		SourceProvenance:          m.SourceProvenance,
+		SlideGallery:              m.SlideGallery,
+		CompanionAudioURL:         derefStr(m.CompanionAudioURL),
+		CompanionAudioDurationSec: m.CompanionAudioDurationSec,
+		IsVerifiedOfficialSource:  m.IsVerifiedOfficialSource,
+		PublishedAt:               itemTime(m),
+		LikeCount:                 m.LikeCount,
+		CommentCount:              m.CommentCount,
+		ShareCount:                m.ShareCount,
+		ViewCount:                 m.ViewCount,
 	}
 }
 
@@ -1150,10 +1345,10 @@ func leadSummariesByStory(
 	var leads []models.ContentItem
 	leadsQuery := db.Model(&models.ContentItem{}).
 		Select("DISTINCT ON (story_id) "+storyFeedColumns).
-		Where("tenant_id = ? AND story_id IN ? AND status = ? AND "+newsRetentionFeedPredicate, tenantID, storyIDs, models.ContentStatusReady)
+		Where("tenant_id = ? AND story_id IN ? AND status = ? AND COALESCE(feed_visibility, 'visible') = 'visible' AND "+newsRetentionFeedPredicate, tenantID, storyIDs, models.ContentStatusReady)
 	leadsQuery = applyActiveGenerationMembership(db, leadsQuery, tenantID, "news", "story", "content_items.story_id")
 	leadsQuery = applyActiveGenerationMembership(db, leadsQuery, tenantID, "news", "news_item", "content_items.public_id")
-	leadsQuery.Order("story_id, CASE WHEN COALESCE(news_retention_state, 'full') <> 'full' AND news_feed_role = 'lead' THEN 0 ELSE 1 END, CASE WHEN UPPER(COALESCE(format, 'ARTICLE')) = 'ARTICLE' THEN 0 WHEN UPPER(COALESCE(format, '')) = 'COMMENT' THEN 2 ELSE 1 END, like_count*3 + share_count*5 + comment_count*2 DESC").Find(&leads)
+	leadsQuery.Order("story_id, CASE WHEN COALESCE(news_retention_state, 'full') <> 'full' AND news_feed_role = 'lead' THEN 0 ELSE 1 END, CASE WHEN UPPER(COALESCE(format, 'ARTICLE')) = 'ARTICLE' OR (UPPER(COALESCE(format, '')) = 'DISPATCH' AND is_verified_official_source = true) THEN 0 WHEN UPPER(COALESCE(format, '')) IN ('COMMENT', 'REACTION') THEN 2 ELSE 1 END, like_count*3 + share_count*5 + comment_count*2 DESC").Find(&leads)
 	sourceImageByFeedURL := loadSourceImagesByFeedURL(db, tenantID, leads)
 	missingThumbStoryIDs := make([]uuid.UUID, 0)
 	for _, top := range leads {
@@ -1199,26 +1394,31 @@ func leadSummariesByStory(
 			thumbURL = siblingThumbByStory[sid]
 		}
 		out[sid] = StorySummary{
-			StoryID:        sid,
-			LeadID:         top.PublicID,
-			Label:          t.Label,
-			LastMemberAt:   lastMemberAt,
-			Lifecycle:      storyLifecycle(circ.Policy, circ.Window, lastMemberAt, memberCount, false),
-			Category:       derefStr(t.Category),
-			TopicTags:      []string(top.TopicTags),
-			Title:          derefStr(top.Title),
-			Excerpt:        derefStr(top.Excerpt),
-			ThumbnailURL:   thumbURL,
-			SourceName:     derefStr(top.SourceName),
-			SourceImageURL: sourceImageForItem(top, sourceImageByFeedURL),
-			Format:         derefStr(top.Format),
-			Source:         string(top.Source),
-			PublishedAt:    itemTime(top),
-			MemberCount:    memberCount,
-			LikeCount:      top.LikeCount,
-			CommentCount:   top.CommentCount,
-			ShareCount:     top.ShareCount,
-			ViewCount:      top.ViewCount,
+			StoryID:                   sid,
+			LeadID:                    top.PublicID,
+			Label:                     t.Label,
+			LastMemberAt:              lastMemberAt,
+			Lifecycle:                 storyLifecycle(circ.Policy, circ.Window, lastMemberAt, memberCount, false),
+			Category:                  derefStr(t.Category),
+			TopicTags:                 []string(top.TopicTags),
+			Title:                     derefStr(top.Title),
+			Excerpt:                   derefStr(top.Excerpt),
+			ThumbnailURL:              thumbURL,
+			SourceName:                derefStr(top.SourceName),
+			SourceImageURL:            sourceImageForItem(top, sourceImageByFeedURL),
+			Format:                    derefStr(top.Format),
+			Source:                    string(top.Source),
+			SourceProvenance:          top.SourceProvenance,
+			SlideGallery:              top.SlideGallery,
+			CompanionAudioURL:         derefStr(top.CompanionAudioURL),
+			CompanionAudioDurationSec: top.CompanionAudioDurationSec,
+			IsVerifiedOfficialSource:  top.IsVerifiedOfficialSource,
+			PublishedAt:               itemTime(top),
+			MemberCount:               memberCount,
+			LikeCount:                 top.LikeCount,
+			CommentCount:              top.CommentCount,
+			ShareCount:                top.ShareCount,
+			ViewCount:                 top.ViewCount,
 		}
 	}
 	return out
