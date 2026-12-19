@@ -444,6 +444,8 @@ func requireEmptyBootstrap(db *gorm.DB) error {
 	return nil
 }
 
+const genericBootstrapMarker = "I_UNDERSTAND_THIS_DATABASE_IS_EMPTY"
+
 func validateEmptyBootstrapTarget() error {
 	raw := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	u, err := url.Parse(raw)
@@ -452,6 +454,17 @@ func validateEmptyBootstrapTarget() error {
 	}
 	host := strings.ToLower(u.Hostname())
 	database := strings.TrimPrefix(u.Path, "/")
+	if os.Getenv("CMS_MIGRATION_BOOTSTRAP_EMPTY") == genericBootstrapMarker {
+		expectedHost := strings.ToLower(strings.TrimSpace(os.Getenv("CMS_MIGRATION_BOOTSTRAP_EXPECTED_HOST")))
+		expectedDatabase := strings.TrimSpace(os.Getenv("CMS_MIGRATION_BOOTSTRAP_EXPECTED_DATABASE"))
+		if expectedHost == "" || expectedDatabase == "" {
+			return fmt.Errorf("--bootstrap-empty requires CMS_MIGRATION_BOOTSTRAP_EXPECTED_HOST and CMS_MIGRATION_BOOTSTRAP_EXPECTED_DATABASE")
+		}
+		if host != expectedHost || database != expectedDatabase {
+			return fmt.Errorf("--bootstrap-empty target does not match the explicitly expected host/database")
+		}
+		return nil
+	}
 	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
 		if os.Getenv("CMS_MIGRATION_BOOTSTRAP_DISPOSABLE") != disposableBootstrapMarker {
 			return fmt.Errorf("--bootstrap-empty requires CMS_MIGRATION_BOOTSTRAP_DISPOSABLE=%s for localhost", disposableBootstrapMarker)
@@ -462,7 +475,7 @@ func validateEmptyBootstrapTarget() error {
 		return nil
 	}
 	if !strings.HasSuffix(host, ".neon.tech") {
-		return fmt.Errorf("--bootstrap-empty supports only localhost or explicitly identified Neon targets")
+		return fmt.Errorf("--bootstrap-empty requires CMS_MIGRATION_BOOTSTRAP_EMPTY=%s plus expected host/database", genericBootstrapMarker)
 	}
 	if os.Getenv("CMS_MIGRATION_BOOTSTRAP_NEON") != neonBootstrapMarker {
 		return fmt.Errorf("--bootstrap-empty on Neon requires CMS_MIGRATION_BOOTSTRAP_NEON=%s", neonBootstrapMarker)
