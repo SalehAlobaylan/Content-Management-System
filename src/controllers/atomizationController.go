@@ -2809,26 +2809,27 @@ func AdminListMediaAtomizationChapters(c *gin.Context) {
 		return
 	}
 	type chapterRow struct {
-		ID                  string    `json:"id"`
-		Title               string    `json:"title"`
-		Summary             *string   `json:"summary"`
-		ParentID            string    `json:"parent_id"`
-		ParentTitle         *string   `json:"parent_title"`
-		ChildID             *string   `json:"child_id"`
-		SourceName          *string   `json:"source_name"`
-		Status              string    `json:"status"`
-		FeedVisibility      *string   `json:"feed_visibility"`
-		Confidence          *float64  `json:"confidence"`
-		StartMs             int       `json:"start_ms"`
-		EndMs               *int      `json:"end_ms"`
-		DurationMs          int       `json:"duration_ms"`
-		DurationBucket      *string   `json:"duration_bucket"`
-		NeedsReviewReason   *string   `json:"needs_review_reason"`
-		PlaybackURL         *string   `json:"playback_url"`
-		PlaybackType        *string   `json:"playback_type"`
-		FallbackPlaybackURL *string   `json:"fallback_playback_url"`
-		HasVideo            *bool     `json:"has_video"`
-		UpdatedAt           time.Time `json:"updated_at"`
+		ID                    string                     `json:"id"`
+		Title                 string                     `json:"title"`
+		Summary               *string                    `json:"summary"`
+		ParentID              string                     `json:"parent_id"`
+		ParentTitle           *string                    `json:"parent_title"`
+		ChildID               *string                    `json:"child_id"`
+		SourceName            *string                    `json:"source_name"`
+		Status                string                     `json:"status"`
+		FeedVisibility        *string                    `json:"feed_visibility"`
+		Confidence            *float64                   `json:"confidence"`
+		StartMs               int                        `json:"start_ms"`
+		EndMs                 *int                       `json:"end_ms"`
+		DurationMs            int                        `json:"duration_ms"`
+		DurationBucket        *string                    `json:"duration_bucket"`
+		NeedsReviewReason     *string                    `json:"needs_review_reason"`
+		PlaybackURL           *string                    `json:"playback_url"`
+		PlaybackType          *string                    `json:"playback_type"`
+		FallbackPlaybackURL   *string                    `json:"fallback_playback_url"`
+		HasVideo              *bool                      `json:"has_video"`
+		UpdatedAt             time.Time                  `json:"updated_at"`
+		LatestAutopilotAction *studioLatestActionSummary `json:"latest_autopilot_action,omitempty" gorm:"-"`
 	}
 	where := []string{"ch.tenant_id = ?", "p.type IN ('VIDEO','PODCAST')"}
 	args := []interface{}{principal.TenantID}
@@ -2885,6 +2886,23 @@ func AdminListMediaAtomizationChapters(c *gin.Context) {
 		LIMIT ?`, args...).Scan(&rows).Error; err != nil {
 		mediaAtomizationQueryError(c, err)
 		return
+	}
+	if len(rows) > 0 {
+		chapterIDs := make([]uuid.UUID, 0, len(rows))
+		for _, r := range rows {
+			if id, err := uuid.Parse(r.ID); err == nil {
+				chapterIDs = append(chapterIDs, id)
+			}
+		}
+		latestByChapter := loadLatestStudioActionsByChapterIDs(db, principal.TenantID, chapterIDs)
+		for i := range rows {
+			if id, err := uuid.Parse(rows[i].ID); err == nil {
+				if summary, ok := latestByChapter[id]; ok {
+					s := summary
+					rows[i].LatestAutopilotAction = &s
+				}
+			}
+		}
 	}
 	c.JSON(http.StatusOK, utils.ResponseMessage{Code: http.StatusOK, Message: "Media atomization chapters fetched", Data: gin.H{"items": rows}})
 }

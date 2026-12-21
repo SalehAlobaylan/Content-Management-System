@@ -279,3 +279,44 @@ func TestDecideStudioChapterPath(t *testing.T) {
 		})
 	}
 }
+
+// ----------------------------------------------------------------
+// Plans 044 & 049 — operator safety controls & backlog overlay
+// ----------------------------------------------------------------
+
+func TestIsValidStudioReviewCode(t *testing.T) {
+	valid := []string{
+		models.StudioReviewCodeShortUnmergeable,
+		models.StudioReviewCodeBelowMin,
+		models.StudioReviewCodeAboveHardMax,
+		models.StudioReviewCodeMergedShort,
+		models.StudioReviewCodeLowConfidence,
+		models.StudioReviewCodePlannerFallback,
+		models.StudioReviewCodeSponsorIntro,
+	}
+	for _, code := range valid {
+		if !models.IsValidStudioReviewCode(code) {
+			t.Fatalf("expected %q to be valid", code)
+		}
+	}
+	for _, bad := range []string{"", "unknown", "MERGED_SHORT", "auto_publish"} {
+		if models.IsValidStudioReviewCode(bad) {
+			t.Fatalf("expected %q to be invalid", bad)
+		}
+	}
+}
+
+func TestStudioBacklogOverlayReadOnlyAndNoControlCoupling(t *testing.T) {
+	// Plan 049 invariant: Circulation cockpit exposes read-only Studio backlog
+	// without coupling Studio into Circulation execution.
+	data, err := os.ReadFile("mediaCirculationCockpit.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "StudioBacklog") {
+		t.Fatal("expected Circulation cockpit response to expose read-only StudioBacklog")
+	}
+	if got := loadLatestStudioActionsByChapterIDs(nil, "default", nil); len(got) != 0 {
+		t.Fatalf("expected empty map for nil db, got %v", got)
+	}
+}

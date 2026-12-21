@@ -68,12 +68,31 @@ func computeStudioReasonCodeTrust(db *gorm.DB, tenantID, code string, policy mod
 		trust.ApprovePct = float64(trust.Approvals) / float64(trust.Decisions) * 100
 	}
 	trust.Reversals, trust.ReversalPct = studioReasonCodeReversals(db, tenantID, code)
+	trust.LockedOff = isStudioReasonCodeLockedOff(db, tenantID, code)
 
-	trust.Earned = trust.Decisions >= policy.TrustMinDecisions &&
+	trust.Earned = !trust.LockedOff &&
+		trust.Decisions >= policy.TrustMinDecisions &&
 		trust.ApprovePct >= float64(policy.TrustMinApprovePct) &&
 		trust.Reversals == 0 &&
 		trust.ReversalPct < float64(policy.TrustMaxReversalPct)
 	return trust
+}
+
+// isStudioReasonCodeLockedOff checks whether an operator has manually locked
+// this tenant+code off from auto-publish. Fails open to false only on missing
+// row; DB errors fail closed (locked) so an unreadable lock table never
+// widens Safe Auto authority.
+func isStudioReasonCodeLockedOff(db *gorm.DB, tenantID, code string) bool {
+	if db == nil {
+		return false
+	}
+	var count int64
+	if err := db.Model(&models.MediaStudioTrustLock{}).
+		Where("tenant_id = ? AND review_code = ?", tenantID, code).
+		Count(&count).Error; err != nil {
+		return true
+	}
+	return count > 0
 }
 
 // studioReasonCodeReversals returns the number and percentage of autopilot

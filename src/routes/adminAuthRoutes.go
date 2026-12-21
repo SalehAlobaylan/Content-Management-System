@@ -437,8 +437,12 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.POST("/media/studio/autopilot/run", perm("aggregation", "manage"), controllers.RunMediaStudioAutopilotNow)
 	adminGroup.GET("/media/studio/autopilot/runs", perm("aggregation", "read"), controllers.ListMediaStudioAutopilotRuns)
 	adminGroup.GET("/media/studio/autopilot/runs/:id", perm("aggregation", "read"), controllers.GetMediaStudioAutopilotRun)
+	adminGroup.GET("/media/studio/autopilot/actions/:id", perm("aggregation", "read"), controllers.GetMediaStudioAutopilotAction)
 	adminGroup.GET("/media/studio/autopilot/proposals", perm("aggregation", "read"), controllers.ListMediaStudioAutopilotProposals)
 	adminGroup.POST("/media/studio/autopilot/pause", perm("aggregation", "manage"), controllers.PauseMediaStudioAutopilot)
+	adminGroup.POST("/media/studio/autopilot/resume", perm("aggregation", "manage"), controllers.ResumeMediaStudioAutopilot)
+	adminGroup.POST("/media/studio/autopilot/trust/:code/lock", perm("aggregation", "manage"), controllers.LockMediaStudioTrustCode)
+	adminGroup.DELETE("/media/studio/autopilot/trust/:code/lock", perm("aggregation", "manage"), controllers.UnlockMediaStudioTrustCode)
 
 	// System Health / Incident Autopilot — platform probes, incident ledger, bounded containment.
 	// System Health can pause or resume automation across services, so it has the

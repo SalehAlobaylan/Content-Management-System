@@ -74,22 +74,23 @@ func GetMediaStudioAutopilotPolicy(c *gin.Context) {
 }
 
 type mediaStudioAutopilotPolicyPatch struct {
-	AutopilotEnabled      *bool            `json:"autopilot_enabled"`
-	AutopilotMode         *string          `json:"autopilot_mode"`
-	ObserveProposals      *bool            `json:"observe_proposals"`
-	IntervalMinutes       *int             `json:"interval_minutes"`
-	ChainDebounceMinutes  *int             `json:"chain_debounce_minutes"`
-	MaxClearsPerRun       *int             `json:"max_clears_per_run"`
-	MaxPublishesPerRun    *int             `json:"max_publishes_per_run"`
-	MaxRejectsPerRun      *int             `json:"max_rejects_per_run"`
-	MaxSTTPerRun          *int             `json:"max_stt_per_run"`
-	MaxProposalsPerRun    *int             `json:"max_proposals_per_run"`
-	AgedThresholdDays     *int             `json:"aged_threshold_days"`
-	DirtyWorkbenchMinutes *int             `json:"dirty_workbench_minutes"`
-	TrustMinDecisions     *int             `json:"trust_min_decisions"`
-	TrustMinApprovePct    *int             `json:"trust_min_approve_pct"`
-	TrustMaxReversalPct   *int             `json:"trust_max_reversal_pct"`
-	PausedUntil           *json.RawMessage `json:"paused_until"`
+	AutopilotEnabled         *bool            `json:"autopilot_enabled"`
+	AutopilotMode            *string          `json:"autopilot_mode"`
+	ConfirmSafeAutoPromotion *bool            `json:"confirm_safe_auto_promotion"`
+	ObserveProposals         *bool            `json:"observe_proposals"`
+	IntervalMinutes          *int             `json:"interval_minutes"`
+	ChainDebounceMinutes     *int             `json:"chain_debounce_minutes"`
+	MaxClearsPerRun          *int             `json:"max_clears_per_run"`
+	MaxPublishesPerRun       *int             `json:"max_publishes_per_run"`
+	MaxRejectsPerRun         *int             `json:"max_rejects_per_run"`
+	MaxSTTPerRun             *int             `json:"max_stt_per_run"`
+	MaxProposalsPerRun       *int             `json:"max_proposals_per_run"`
+	AgedThresholdDays        *int             `json:"aged_threshold_days"`
+	DirtyWorkbenchMinutes    *int             `json:"dirty_workbench_minutes"`
+	TrustMinDecisions        *int             `json:"trust_min_decisions"`
+	TrustMinApprovePct       *int             `json:"trust_min_approve_pct"`
+	TrustMaxReversalPct      *int             `json:"trust_max_reversal_pct"`
+	PausedUntil              *json.RawMessage `json:"paused_until"`
 }
 
 func (p mediaStudioAutopilotPolicyPatch) applyTo(policy *models.MediaStudioAutopilotPolicy) error {
@@ -169,11 +170,23 @@ func UpdateMediaStudioAutopilotPolicy(c *gin.Context) {
 		return
 	}
 	policy := loadEffectiveMediaStudioAutopilotPolicy(db, principal.TenantID)
+	prevMode := policy.AutopilotMode
 	if err := req.applyTo(&policy); err != nil {
 		c.JSON(http.StatusBadRequest, authErrorResponse{Message: err.Error(), Code: "INVALID_REQUEST"})
 		return
 	}
 	policy = sanitizeMediaStudioAutopilotPolicy(policy)
+	// Deliberate promotion gate (Plan 044): transitioning from Observe to Safe Auto
+	// requires explicit confirmation so a stray toggle cannot enable autonomous actions.
+	if prevMode != models.StudioAutopilotModeSafeAuto &&
+		policy.AutopilotMode == models.StudioAutopilotModeSafeAuto &&
+		(req.ConfirmSafeAutoPromotion == nil || !*req.ConfirmSafeAutoPromotion) {
+		c.JSON(http.StatusBadRequest, authErrorResponse{
+			Message: "Promoting Media Studio from Observe to Safe Auto requires explicit confirmation (confirm_safe_auto_promotion=true)",
+			Code:    "SAFE_AUTO_PROMOTION_CONFIRMATION_REQUIRED",
+		})
+		return
+	}
 	if err := db.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "tenant_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{
@@ -189,8 +202,9 @@ func UpdateMediaStudioAutopilotPolicy(c *gin.Context) {
 		return
 	}
 	writeStudioAutopilotAudit(db, principal, "media_studio.autopilot.policy.update", principal.TenantID, map[string]interface{}{
-		"enabled": policy.AutopilotEnabled,
-		"mode":    policy.AutopilotMode,
+		"enabled":          policy.AutopilotEnabled,
+		"mode":             policy.AutopilotMode,
+		"promoted_to_auto": prevMode != models.StudioAutopilotModeSafeAuto && policy.AutopilotMode == models.StudioAutopilotModeSafeAuto,
 	})
 	c.JSON(http.StatusOK, gin.H{"data": policy})
 }
@@ -525,6 +539,227 @@ func PauseMediaStudioAutopilot(c *gin.Context) {
 	}
 	writeStudioAutopilotAudit(db, principal, "media_studio.autopilot.pause", principal.TenantID, map[string]interface{}{"paused_until": until})
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"paused_until": until}})
+}
+
+// ResumeMediaStudioAutopilot clears only paused_until while preserving every
+// policy knob (Plan 044). Audited separately from policy updates.
+func ResumeMediaStudioAutopilot(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	db := c.MustGet("db").(*gorm.DB)
+	policy := loadEffectiveMediaStudioAutopilotPolicy(db, principal.TenantID)
+	policy.PausedUntil = nil
+	if err := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "tenant_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"paused_until", "updated_at"}),
+	}).Create(&policy).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, authErrorResponse{Message: "Failed to resume", Code: "SAVE_FAILED"})
+		return
+	}
+	writeStudioAutopilotAudit(db, principal, "media_studio.autopilot.resume", principal.TenantID, map[string]interface{}{"resumed": true})
+	c.JSON(http.StatusOK, gin.H{"data": policy})
+}
+
+// LockMediaStudioTrustCode manually locks a single review-reason code off from
+// Safe Auto auto-publication without disabling Media Studio (Plan 044).
+func LockMediaStudioTrustCode(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	code := strings.TrimSpace(c.Param("code"))
+	if !models.IsValidStudioReviewCode(code) {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Unknown Studio review code", Code: "INVALID_REVIEW_CODE"})
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	db := c.MustGet("db").(*gorm.DB)
+	lock := models.MediaStudioTrustLock{
+		TenantID:   principal.TenantID,
+		ReviewCode: code,
+		LockedBy:   principal.Email,
+		Reason:     strings.TrimSpace(body.Reason),
+	}
+	if err := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "review_code"}},
+		DoUpdates: clause.AssignmentColumns([]string{"locked_by", "reason", "updated_at"}),
+	}).Create(&lock).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, authErrorResponse{Message: "Failed to lock review code", Code: "SAVE_FAILED"})
+		return
+	}
+	writeStudioAutopilotAudit(db, principal, "media_studio.autopilot.trust.lock", code, map[string]interface{}{
+		"code":   code,
+		"reason": lock.Reason,
+	})
+	policy := loadEffectiveMediaStudioAutopilotPolicy(db, principal.TenantID)
+	c.JSON(http.StatusOK, gin.H{"data": computeStudioReasonCodeTrust(db, principal.TenantID, code, policy)})
+}
+
+// UnlockMediaStudioTrustCode removes an operator's manual lock on a review-reason
+// code, restoring normal statistical trust evaluation (Plan 044).
+func UnlockMediaStudioTrustCode(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	code := strings.TrimSpace(c.Param("code"))
+	if !models.IsValidStudioReviewCode(code) {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Unknown Studio review code", Code: "INVALID_REVIEW_CODE"})
+		return
+	}
+	db := c.MustGet("db").(*gorm.DB)
+	if err := db.Where("tenant_id = ? AND review_code = ?", principal.TenantID, code).
+		Delete(&models.MediaStudioTrustLock{}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, authErrorResponse{Message: "Failed to unlock review code", Code: "SAVE_FAILED"})
+		return
+	}
+	writeStudioAutopilotAudit(db, principal, "media_studio.autopilot.trust.unlock", code, map[string]interface{}{
+		"code": code,
+	})
+	policy := loadEffectiveMediaStudioAutopilotPolicy(db, principal.TenantID)
+	c.JSON(http.StatusOK, gin.H{"data": computeStudioReasonCodeTrust(db, principal.TenantID, code, policy)})
+}
+
+// GetMediaStudioAutopilotAction returns one tenant-scoped Studio action ledger
+// row for 1-click attribution deep links (Plan 044). Cross-tenant IDs return 404.
+func GetMediaStudioAutopilotAction(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	actionID, err := uuid.Parse(strings.TrimSpace(c.Param("id")))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Invalid action ID", Code: "INVALID_ID"})
+		return
+	}
+	db := c.MustGet("db").(*gorm.DB)
+	var action models.MediaStudioAction
+	if err := db.Where("public_id = ? AND tenant_id = ?", actionID, principal.TenantID).First(&action).Error; err != nil {
+		c.JSON(http.StatusNotFound, authErrorResponse{Message: "Studio action not found", Code: "NOT_FOUND"})
+		return
+	}
+	var run models.MediaStudioRun
+	var runPublicID string
+	if db.Where("id = ? AND tenant_id = ?", action.RunID, principal.TenantID).First(&run).Error == nil {
+		runPublicID = run.PublicID.String()
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"action": action,
+		"run_id": runPublicID,
+	}})
+}
+
+// studioLatestActionSummary is a compact batched attribution projection for
+// Review, Chapter, and Workbench surfaces (Plan 044 — zero N+1 queries).
+type studioLatestActionSummary struct {
+	ActionID  string    `json:"action_id"`
+	RunID     string    `json:"run_id,omitempty"`
+	Verdict   string    `json:"verdict"`
+	Status    string    `json:"status"`
+	Guardrail string    `json:"guardrail,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+func loadLatestStudioActionsByChapterIDs(db *gorm.DB, tenantID string, chapterIDs []uuid.UUID) map[uuid.UUID]studioLatestActionSummary {
+	out := map[uuid.UUID]studioLatestActionSummary{}
+	if db == nil || len(chapterIDs) == 0 {
+		return out
+	}
+	var rows []struct {
+		ChapterID uuid.UUID
+		ActionID  uuid.UUID
+		RunID     uuid.UUID
+		Verdict   string
+		Status    string
+		Guardrail string
+		StartedAt time.Time
+	}
+	_ = db.Raw(`
+		SELECT DISTINCT ON (a.chapter_id)
+			a.chapter_id,
+			a.public_id AS action_id,
+			r.public_id AS run_id,
+			a.verdict,
+			a.status,
+			a.guardrail,
+			a.started_at
+		FROM media_studio_actions a
+		LEFT JOIN media_studio_runs r ON r.id = a.run_id AND r.tenant_id = a.tenant_id
+		WHERE a.tenant_id = ? AND a.chapter_id IN ?
+		ORDER BY a.chapter_id, a.started_at DESC, a.id DESC`,
+		tenantID, chapterIDs,
+	).Scan(&rows).Error
+	for _, r := range rows {
+		out[r.ChapterID] = studioLatestActionSummary{
+			ActionID:  r.ActionID.String(),
+			RunID:     r.RunID.String(),
+			Verdict:   r.Verdict,
+			Status:    r.Status,
+			Guardrail: r.Guardrail,
+			StartedAt: r.StartedAt,
+		}
+	}
+	return out
+}
+
+// studioBacklogOverlay is a strictly read-only summary embedded in the
+// Circulation cockpit so lead operators see downstream clearance pressure
+// without coupling Studio into Circulation execution (Plan 049).
+type studioBacklogOverlay struct {
+	State                string    `json:"state"` // current | paused | off | unavailable
+	Headline             string    `json:"headline,omitempty"`
+	ReviewQueueDepth     *int      `json:"review_queue_depth,omitempty"`
+	AgedCount            *int      `json:"aged_count,omitempty"`
+	OldestCaseAgeHours   *float64  `json:"oldest_case_age_hours,omitempty"`
+	TranscriptAutoRepair *int      `json:"transcript_auto_repair,omitempty"`
+	HelperEnabled        bool      `json:"helper_enabled"`
+	HelperMode           string    `json:"helper_mode"`
+	HelperPaused         bool      `json:"helper_paused"`
+	SnapshotAt           time.Time `json:"snapshot_at"`
+	InboxURL             string    `json:"inbox_url"`
+	UnavailableReason    string    `json:"unavailable_reason,omitempty"`
+}
+
+func buildStudioBacklogOverlay(db *gorm.DB, tenantID string) studioBacklogOverlay {
+	now := time.Now().UTC()
+	policy := loadEffectiveMediaStudioAutopilotPolicy(db, tenantID)
+	paused := policy.PausedUntil != nil && policy.PausedUntil.After(now)
+	overlay := studioBacklogOverlay{
+		HelperEnabled: policy.AutopilotEnabled,
+		HelperMode:    policy.AutopilotMode,
+		HelperPaused:  paused,
+		SnapshotAt:    now,
+		InboxURL:      "/platform/media/atomization?tab=autopilot",
+	}
+	snap, err := collectStudioHealth(db, tenantID, policy.AgedThresholdDays)
+	if err != nil {
+		overlay.State = "unavailable"
+		overlay.UnavailableReason = "Studio queue health is temporarily unavailable."
+		return overlay
+	}
+	depth := snap.ReviewQueueDepth
+	aged := snap.AgedCount
+	oldest := snap.OldestCaseAgeHours
+	transcript := snap.TranscriptAutoRepair
+	overlay.Headline = snap.Headline
+	overlay.ReviewQueueDepth = &depth
+	overlay.AgedCount = &aged
+	overlay.OldestCaseAgeHours = &oldest
+	overlay.TranscriptAutoRepair = &transcript
+	switch {
+	case !policy.AutopilotEnabled:
+		overlay.State = "off"
+	case paused:
+		overlay.State = "paused"
+	default:
+		overlay.State = "current"
+	}
+	return overlay
 }
 
 // ---------------------------------------------------------------

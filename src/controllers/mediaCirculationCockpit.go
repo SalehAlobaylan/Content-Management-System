@@ -75,6 +75,7 @@ type mediaCirculationCockpitResponse struct {
 	Autopilot            mediaAutopilotStatusBlock               `json:"autopilot"`
 	Delivery             mediaCirculationDeliveryProof           `json:"delivery"`
 	Schedules            mediaCirculationSourceScheduleProof     `json:"schedules"`
+	StudioBacklog        studioBacklogOverlay                    `json:"studio_backlog"`
 }
 
 const (
@@ -177,6 +178,7 @@ func GetMediaCirculationCockpit(c *gin.Context) {
 		Autopilot:            buildMediaAutopilotStatus(db, principal.TenantID, health.Policy),
 		Delivery:             loadMediaCirculationDeliveryProof(db, principal.TenantID),
 		Schedules:            loadMediaCirculationSourceScheduleProof(db, principal.TenantID),
+		StudioBacklog:        buildStudioBacklogOverlay(db, principal.TenantID),
 	}
 	resp.Summary = summarizeCockpitRecommendations(rows)
 	c.JSON(http.StatusOK, resp)

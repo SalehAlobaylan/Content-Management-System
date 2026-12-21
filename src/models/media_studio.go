@@ -51,6 +51,16 @@ func StudioReviewPrimaryCode(codes []string) string {
 	return ""
 }
 
+// IsValidStudioReviewCode reports whether code is in the fixed Studio taxonomy.
+func IsValidStudioReviewCode(code string) bool {
+	for _, c := range studioReviewCodePrecedence {
+		if c == code {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- Autopilot mode ladder (shared with the lead; stage 5 G5/G9) ----
 const (
 	StudioAutopilotModeObserve  = "observe"
@@ -234,4 +244,20 @@ type MediaStudioAction struct {
 
 func (MediaStudioAction) TableName() string {
 	return "media_studio_actions"
+}
+
+// MediaStudioTrustLock persists an operator's manual lock-off for a specific
+// review-reason code so Safe Auto cannot auto-publish that category even when
+// statistical trust thresholds are met (Plan 044).
+type MediaStudioTrustLock struct {
+	TenantID   string    `gorm:"type:varchar(64);primaryKey" json:"tenant_id"`
+	ReviewCode string    `gorm:"type:varchar(32);primaryKey" json:"review_code"`
+	LockedBy   string    `gorm:"type:varchar(255);not null;default:''" json:"locked_by"`
+	Reason     string    `gorm:"type:text;not null;default:''" json:"reason"`
+	CreatedAt  time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+func (MediaStudioTrustLock) TableName() string {
+	return "media_studio_trust_locks"
 }
