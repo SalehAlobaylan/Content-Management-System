@@ -106,6 +106,7 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.POST("/discovery/build-graph", perm("source", "write"), controllers.BuildGraph)
 	adminGroup.POST("/discovery/import-youtube", perm("source", "write"), controllers.ImportYouTube)
 	adminGroup.POST("/discovery/import-youtube-links", perm("source", "write"), controllers.ImportYouTubeLinks)
+	adminGroup.POST("/discovery/youtube-browse", perm("source", "read"), controllers.BrowseYouTube)
 	adminGroup.POST("/discovery/short-form/run", perm("source", "write"), controllers.RunShortFormDiscovery)
 	adminGroup.GET("/discovery/authorities", perm("source", "read"), controllers.GetAuthorities)
 

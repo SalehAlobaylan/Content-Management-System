@@ -316,7 +316,8 @@ func TestMediaApprovalHandoffStatus(t *testing.T) {
 		{name: "waiting after first fetch", source: newsSourceResponse{contentSourceResponse: contentSourceResponse{IsActive: true, LastFetchedAt: &now}}, want: "waiting_for_items"},
 		{name: "producing", source: newsSourceResponse{contentSourceResponse: contentSourceResponse{IsActive: true}, ItemsCount: 3, Ready: 2}, want: "producing"},
 		{name: "failed output", source: newsSourceResponse{contentSourceResponse: contentSourceResponse{IsActive: true}, Failed: 1}, want: "needs_attention"},
-		{name: "disabled", source: newsSourceResponse{contentSourceResponse: contentSourceResponse{IsActive: false}}, want: "needs_attention"},
+		{name: "disabled", source: newsSourceResponse{contentSourceResponse: contentSourceResponse{IsActive: false}}, want: "paused"},
+		{name: "disabled with failures", source: newsSourceResponse{contentSourceResponse: contentSourceResponse{IsActive: false}, Failed: 2}, want: "needs_attention"},
 	}
 
 	for _, tt := range cases {

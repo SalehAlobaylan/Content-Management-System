@@ -313,11 +313,28 @@ func scoreSuggestionRows(db *gorm.DB, tenantID string, profileID *uint, rows []m
 		if n == 0 {
 			continue
 		}
-		relevance := sum / float64(n)
+		relevance := calibrateCosineRelevance(sum / float64(n))
 		score := relevance * noveltyFactor(db, tenantID, meanVector(vecs), dupThreshold, dupPenalty, sampleSpaceID)
 		s := score
 		rows[i].RelevanceScore = &s
 	}
+}
+
+// calibrateCosineRelevance stretches raw dense-embedding cosine similarity
+// (which naturally clusters in ~0.15..0.55 for short interest profiles vs.
+// episode titles) onto a legible 0.05..0.98 relevance scale while strictly
+// preserving monotonic ranking order.
+func calibrateCosineRelevance(raw float64) float64 {
+	const floor = 0.14
+	const ceiling = 0.56
+	if raw <= floor {
+		return clamp01(0.05 + (raw/floor)*0.10)
+	}
+	if raw >= ceiling {
+		return clamp01(0.92 + ((raw-ceiling)/(1.0-ceiling))*0.06)
+	}
+	norm := (raw - floor) / (ceiling - floor)
+	return clamp01(0.15 + norm*0.77)
 }
 
 // meanVector returns the element-wise mean of equal-length vectors.

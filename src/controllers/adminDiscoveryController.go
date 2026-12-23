@@ -937,7 +937,7 @@ func UpdateDiscoveryConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Invalid request: " + err.Error(), Code: "INVALID_REQUEST"})
 		return
 	}
-	for _, v := range []float64{req.MinConfidence, req.MinRelevance, req.DupThreshold, req.DupPenalty, req.WeightOutlier} {
+	for _, v := range []float64{req.MinConfidence, req.MinRelevance, req.DupThreshold, req.DupPenalty, req.WeightOutlier, req.PromotionThreshold} {
 		if v < 0 || v > 1 {
 			c.JSON(http.StatusBadRequest, authErrorResponse{Message: "thresholds must be in [0,1]", Code: "INVALID_RANGE"})
 			return
@@ -962,6 +962,9 @@ func UpdateDiscoveryConfig(c *gin.Context) {
 	}
 	if req.SweepIntervalHours < 1 {
 		req.SweepIntervalHours = 1
+	}
+	if req.GraphBuildIntervalHours < 1 {
+		req.GraphBuildIntervalHours = 24
 	}
 	if req.MaxCandidatesPerProfile < 1 {
 		req.MaxCandidatesPerProfile = 1
@@ -1134,6 +1137,56 @@ func ImportYouTubeLinks(c *gin.Context) {
 		audit = "failure"
 	}
 	writeDiscoveryAudit(db, principal, "discovery.import_youtube_links", profileID, audit, "")
+	c.Data(status, "application/json", body)
+}
+
+// BrowseYouTube handles POST /admin/discovery/youtube-browse — read-only live
+// guest InnerTube browse of YouTube Podcasts or regional Trending so admins can
+// preview and select trending channels without touching DevTools.
+func BrowseYouTube(c *gin.Context) {
+	if _, ok := requireAdminPrincipal(c); !ok {
+		return
+	}
+	var req struct {
+		Surface string `json:"surface"`
+		HL      string `json:"hl"`
+		GL      string `json:"gl"`
+		Limit   int    `json:"limit"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	surface := strings.TrimSpace(strings.ToLower(req.Surface))
+	if surface != "trending" {
+		surface = "podcasts"
+	}
+	hl := strings.TrimSpace(req.HL)
+	if hl == "" {
+		hl = "ar"
+	}
+	gl := strings.TrimSpace(strings.ToUpper(req.GL))
+	if gl == "" {
+		gl = "SA"
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > 60 {
+		limit = 30
+	}
+
+	aggregationBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AGGREGATION_BASE_URL")), "/")
+	if aggregationBaseURL == "" {
+		c.JSON(http.StatusServiceUnavailable, authErrorResponse{Message: "Aggregation service URL is not configured", Code: "AGGREGATION_NOT_CONFIGURED"})
+		return
+	}
+	payload := map[string]interface{}{
+		"surface": surface,
+		"hl":      hl,
+		"gl":      gl,
+		"limit":   limit,
+	}
+	body, status, err := proxyAggregationRequest(aggregationBaseURL, "/admin/discovery/youtube-browse", c.GetHeader("Authorization"), payload)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, authErrorResponse{Message: "Aggregation request failed: " + err.Error(), Code: "AGGREGATION_FAILED"})
+		return
+	}
 	c.Data(status, "application/json", body)
 }
 
@@ -1787,8 +1840,11 @@ func buildMediaSourceApprovalHandoffs(
 }
 
 func mediaApprovalHandoffStatus(source newsSourceResponse) string {
-	if !source.IsActive || source.Failed > 0 {
+	if source.Failed > 0 {
 		return "needs_attention"
+	}
+	if !source.IsActive {
+		return "paused"
 	}
 	if source.ItemsCount > 0 || source.Ready > 0 {
 		return "producing"
