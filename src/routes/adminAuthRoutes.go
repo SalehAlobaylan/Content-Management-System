@@ -140,6 +140,8 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.GET("/content/bulk-delete/reviews/:id", perm("content", "delete"), controllers.GetNewsContentDeleteReview)
 	adminGroup.POST("/content/bulk-delete/reviews/:id/apply", perm("content", "delete"), controllers.ApplyNewsContentDelete)
 	adminGroup.POST("/content/bulk-status", perm("content", "write"), controllers.BulkStatusChange)
+	adminGroup.POST("/content/archive-preview", perm("content", "read"), controllers.PreviewArchiveContent)
+	adminGroup.POST("/content/archive-and-purge", perm("content", "write"), controllers.ArchiveAndPurgeContent)
 	adminGroup.POST("/content/bulk-tags", perm("content", "write"), controllers.BulkEditTags)
 	adminGroup.POST("/content/bulk-topic", perm("content", "write"), controllers.BulkAssignTopic)
 

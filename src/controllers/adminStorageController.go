@@ -36,6 +36,8 @@ const (
 	storageRoleAtomizedParentSource         = "atomized_parent_source"
 	storageRoleUnsuitableMedia              = "unsuitable_media"
 	storageRoleFailedOrOrphanArtifact       = "failed_or_orphan_artifact"
+	storageRoleArchivedLiability            = "archived_holding_storage"
+	archivedStorageGraceWindow              = 24 * time.Hour
 )
 
 // -----------------------------------------------------------------------------
@@ -50,6 +52,8 @@ type storageStatsResponse struct {
 	ByArtifactType   map[string]int64       `json:"by_artifact_type"`
 	ByContentType    map[string]contentSize `json:"by_content_type"`
 	DBTrackedBytes   int64                  `json:"db_tracked_bytes"`
+	ArchivedBytes    int64                  `json:"archived_bytes"`
+	ArchivedCount    int64                  `json:"archived_count"`
 	LiveStatsAt      string                 `json:"live_stats_at"`
 	AggregationError string                 `json:"aggregation_error,omitempty"`
 	ColdEnabled      bool                   `json:"cold_enabled"`
@@ -100,6 +104,11 @@ func GetStorageStats(c *gin.Context) {
 		return
 	}
 	resp.ByContentType, resp.DBTrackedBytes = totals, trackedBytes
+	archivedBytes, archivedCount, err := readArchivedStorageTotals(db.WithContext(c.Request.Context()), principal.TenantID)
+	if err == nil {
+		resp.ArchivedBytes = archivedBytes
+		resp.ArchivedCount = archivedCount
+	}
 
 	// Live numbers from Aggregation
 	live, err := callAggregationStorageStats(c.GetHeader("Authorization"))
@@ -125,6 +134,8 @@ func GetStorageStats(c *gin.Context) {
 
 // readStorageContentTotals is the owner-owned, read-only CMS ledger aggregate.
 // Operator and the native Storage page must use the same tenant/status rules.
+// Archived items that still hold live R2 bytes (file_size_bytes > 0 and active
+// storage_state) are included so DB-tracked totals match physical bucket reality.
 func readStorageContentTotals(db *gorm.DB, tenantID string) (map[string]contentSize, int64, error) {
 	var rows []struct {
 		Type  string
@@ -133,7 +144,8 @@ func readStorageContentTotals(db *gorm.DB, tenantID string) (map[string]contentS
 	}
 	query := db.Model(&models.ContentItem{}).
 		Select("type, COALESCE(SUM(file_size_bytes),0) as bytes, COUNT(*) as count").
-		Where("tenant_id = ? AND status != ?", tenantID, models.ContentStatusArchived)
+		Where("tenant_id = ?", tenantID).
+		Where("(status != ? OR file_size_bytes > 0)", models.ContentStatusArchived)
 	if feedcontract.SupportsStorageStateSchema(db) {
 		query = query.Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
 			models.StorageStateMissing,
@@ -151,6 +163,27 @@ func readStorageContentTotals(db *gorm.DB, tenantID string) (map[string]contentS
 		total += row.Bytes
 	}
 	return totals, total, nil
+}
+
+func readArchivedStorageTotals(db *gorm.DB, tenantID string) (int64, int64, error) {
+	var row struct {
+		Bytes int64
+		Count int64
+	}
+	query := db.Model(&models.ContentItem{}).
+		Select("COALESCE(SUM(file_size_bytes),0) as bytes, COUNT(*) as count").
+		Where("tenant_id = ? AND status = ? AND file_size_bytes > 0", tenantID, models.ContentStatusArchived)
+	if feedcontract.SupportsStorageStateSchema(db) {
+		query = query.Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
+			models.StorageStateMissing,
+			models.StorageStateRecoverableDeleted,
+			models.StorageStateUnrecoverable,
+		})
+	}
+	if err := query.Scan(&row).Error; err != nil {
+		return 0, 0, err
+	}
+	return row.Bytes, row.Count, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -321,12 +354,13 @@ type candidateFilter struct {
 const storageValueOrderExpr = `COALESCE((SELECT s.value FROM media_intelligence_scores s WHERE s.content_item_id = content_items.public_id), 0.4) ASC, view_count ASC, created_at ASC`
 
 func buildCandidateQuery(db *gorm.DB, f candidateFilter) *gorm.DB {
-	cutoff := time.Now().UTC().AddDate(0, 0, -f.minAgeDays)
+	now := time.Now().UTC()
+	cutoff := now.AddDate(0, 0, -f.minAgeDays)
+	archivedGraceCutoff := now.Add(-archivedStorageGraceWindow)
 
 	q := db.Model(&models.ContentItem{}).
 		Where("tenant_id = ?", f.tenantID).
 		Where("(media_url IS NOT NULL OR thumbnail_url IS NOT NULL)").
-		Where("status != ?", models.ContentStatusArchived).
 		Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
 			models.StorageStateMissing,
 			models.StorageStateRecoverableDeleted,
@@ -338,7 +372,7 @@ func buildCandidateQuery(db *gorm.DB, f candidateFilter) *gorm.DB {
 	// exposure (delete, cold-move) would destroy the exploration valve, so it
 	// is not a candidate for those actions. Re-encode is exempt: it shrinks
 	// bytes while the item stays READY and servable, so exploration continues.
-	// Failed/hidden artifacts are storage liabilities regardless and stay in.
+	// Failed/hidden/archived artifacts are storage liabilities regardless and stay in.
 	if f.archiveAction != "re_encode" {
 		q = q.Where(`NOT (is_feed_unit = TRUE AND status = ? AND NOT EXISTS (
 			SELECT 1 FROM media_intelligence_scores s
@@ -348,10 +382,9 @@ func buildCandidateQuery(db *gorm.DB, f candidateFilter) *gorm.DB {
 
 	if f.archiveAction == "re_encode" {
 		// Re-encode only saves media bytes when a primary media artifact exists.
-		// Failed/missing rows with only thumbnails are storage-accounting
-		// liabilities, not quality-worker candidates.
+		// Failed/archived rows are not quality-worker candidates.
 		q = q.Where("media_url IS NOT NULL").
-			Where("status != ?", models.ContentStatusFailed)
+			Where("status NOT IN ?", []models.ContentStatus{models.ContentStatusFailed, models.ContentStatusArchived})
 	}
 
 	if f.excludeColdTier {
@@ -375,13 +408,17 @@ func buildCandidateQuery(db *gorm.DB, f candidateFilter) *gorm.DB {
 		eligibility = db.Where("status = ?", f.status)
 	case f.deleteFailedImmediately:
 		eligibility = db.Where("status = ?", models.ContentStatusFailed).
-			Or(db.Where("created_at < ? AND (view_count <= ? OR "+confidentlyLowValue+")",
-				cutoff, f.maxViewCount, intelligence.StorageEligibilityMinConfidence, intelligence.StorageEligibilityValueFloor))
+			Or(db.Where("status = ? AND updated_at < ?", models.ContentStatusArchived, archivedGraceCutoff)).
+			Or(db.Where("status != ? AND created_at < ? AND (view_count <= ? OR "+confidentlyLowValue+")",
+				models.ContentStatusArchived, cutoff, f.maxViewCount, intelligence.StorageEligibilityMinConfidence, intelligence.StorageEligibilityValueFloor))
 	default:
-		eligibility = db.Where("created_at < ? AND (view_count <= ? OR "+confidentlyLowValue+")",
-			cutoff, f.maxViewCount, intelligence.StorageEligibilityMinConfidence, intelligence.StorageEligibilityValueFloor)
+		eligibility = db.Where("status = ? AND updated_at < ?", models.ContentStatusArchived, archivedGraceCutoff).
+			Or(db.Where("status != ? AND created_at < ? AND (view_count <= ? OR "+confidentlyLowValue+")",
+				models.ContentStatusArchived, cutoff, f.maxViewCount, intelligence.StorageEligibilityMinConfidence, intelligence.StorageEligibilityValueFloor))
 	}
-	if f.includeAtomizedParents {
+	var atomPolicy models.MediaAtomizationPolicy
+	keepParentMedia := db.Where("tenant_id = ?", f.tenantID).First(&atomPolicy).Error == nil && atomPolicy.KeepParentMediaAfterAtomization
+	if f.includeAtomizedParents && !keepParentMedia {
 		atomizedParent := db.Where("parent_content_item_id IS NULL").
 			Where("type IN ?", []models.ContentType{models.ContentTypeVideo, models.ContentTypePodcast}).
 			Where("duration_sec IS NOT NULL AND duration_sec > ?", podsHardMaxDurationSec).
@@ -402,13 +439,18 @@ func buildCandidateQuery(db *gorm.DB, f candidateFilter) *gorm.DB {
 			Where("duration_sec IS NOT NULL AND duration_sec > ?", podsHardMaxDurationSec).
 			Where("EXISTS (SELECT 1 FROM content_items child WHERE child.parent_content_item_id = content_items.public_id AND child.status = ? AND child.is_feed_unit = TRUE AND child.feed_visibility = 'visible' AND child.media_url IS NOT NULL)", models.ContentStatusReady)
 		failedNeverReady := db.Where("status = ?", models.ContentStatusFailed)
+		archivedHoldingObjects := db.Where("status = ? AND updated_at < ?", models.ContentStatusArchived, archivedGraceCutoff)
 		unsuitableHidden := db.Where("is_feed_unit = FALSE").
 			Where("feed_visibility != 'visible'").
 			Where("media_suitability IN ?", []string{models.MediaSuitabilityVisualDependent, models.MediaSuitabilityUnsuitable})
+		deleteEligibility := db.Where(failedNeverReady).Or(archivedHoldingObjects).Or(unsuitableHidden)
+		if !keepParentMedia {
+			deleteEligibility = db.Where(atomizedParentDelete).Or(deleteEligibility)
+		}
 		q = q.Where(hasRecoveryPointer).
 			Where("NOT (is_feed_unit = TRUE AND status = ?)", models.ContentStatusReady).
-			Where("media_suitability IS NULL OR media_suitability != ?", models.MediaSuitabilityUnknown).
-			Where(db.Where(atomizedParentDelete).Or(failedNeverReady).Or(unsuitableHidden))
+			Where("(status = ? OR media_suitability IS NULL OR media_suitability != ?)", models.ContentStatusArchived, models.MediaSuitabilityUnknown).
+			Where(deleteEligibility)
 	}
 
 	if f.sourceName != "" {
@@ -493,6 +535,9 @@ func mapStorageCandidate(it models.ContentItem) storageCandidate {
 }
 
 func storageRoleForContentItem(it models.ContentItem) (string, string) {
+	if it.Status == models.ContentStatusArchived {
+		return storageRoleArchivedLiability, "archived item still holding storage"
+	}
 	if it.Status == models.ContentStatusFailed {
 		return storageRoleFailedOrOrphanArtifact, "failed ingest artifact"
 	}
@@ -586,8 +631,9 @@ func PurgeStorage(c *gin.Context) {
 		return
 	}
 	for _, item := range items {
-		if item.Type == models.ContentTypeVideo || item.Type == models.ContentTypePodcast {
-			c.JSON(http.StatusConflict, authErrorResponse{Message: "Direct storage purge is disabled for Pods media; use the explicit Pods Reset owner workflow", Code: "PODS_RESET_REQUIRED"})
+		if (item.Type == models.ContentTypeVideo || item.Type == models.ContentTypePodcast) &&
+			item.Status != models.ContentStatusArchived && item.Status != models.ContentStatusFailed {
+			c.JSON(http.StatusConflict, authErrorResponse{Message: "Direct storage purge is disabled for live Pods media; archive the episode first or use the Pods Reset workflow", Code: "PODS_RESET_REQUIRED"})
 			return
 		}
 	}
@@ -1469,6 +1515,25 @@ func callAggregationDeleteObjects(authHeader string, payload aggDeleteRequest) (
 	}
 	if status >= 300 {
 		return aggDeleteResponse{}, fmt.Errorf("aggregation delete responded with %d: %s", status, string(body))
+	}
+	var out aggDeleteResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return aggDeleteResponse{}, err
+	}
+	return out, nil
+}
+
+func callAggregationDeleteObjectsInternal(payload aggDeleteRequest) (aggDeleteResponse, error) {
+	token := strings.TrimSpace(os.Getenv("AGGREGATION_SERVICE_TOKEN"))
+	if token == "" {
+		return aggDeleteResponse{}, fmt.Errorf("AGGREGATION_SERVICE_TOKEN is not configured")
+	}
+	body, status, err := proxyAggregationPost("Bearer "+token, "/internal/storage/delete-objects", payload)
+	if err != nil {
+		return aggDeleteResponse{}, err
+	}
+	if status >= 300 {
+		return aggDeleteResponse{}, fmt.Errorf("aggregation internal delete responded with %d: %s", status, string(body))
 	}
 	var out aggDeleteResponse
 	if err := json.Unmarshal(body, &out); err != nil {

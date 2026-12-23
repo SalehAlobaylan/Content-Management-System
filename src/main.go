@@ -323,6 +323,7 @@ func main() {
 		// sole owner of its declared stage effect.
 		pipeline.StartWorker(db)
 		contentstage.StartWorker(db, controllers.ClassifyContentStage)
+		controllers.StartPostAtomizationParentReclaimWorker(db)
 		controllers.StartArtifactCoverageWorker(db)
 		controllers.StartAtomizationWorkVerifier(db)
 		controllers.StartStudioClearanceWorker(db)

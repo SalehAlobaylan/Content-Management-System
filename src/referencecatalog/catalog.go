@@ -57,7 +57,7 @@ var fields = map[string][]string{
 	"media-sources":      strings.Fields("category type name feed_url image_url api_config metadata"),
 	"quality-profiles":   strings.Fields("source_type name description video_codec max_height target_bitrate_kbps crf preset audio_codec audio_bitrate_kbps audio_channels audio_sample_rate_hz output_container media_kind max_width max_frame_rate video_profile video_level quality_tier profile_purpose passthrough_allowed remux_allowed schema_version thumbnail_offset_seconds thumbnail_max_height allowed_input_mime_types preset_key"),
 }
-var configFields = strings.Fields("username channel_username channel_id mode media_types min_text_length max_age_hours max_results min_duration_minutes max_duration_minutes min_duration_sec initial_atomization_limit chaptering_enabled auto_publish_high_confidence parent_feed_visible preserve_video remove_sponsor_segments min_chapter_minutes min_feed_unit_seconds soft_max_chapter_minutes hard_max_chapter_minutes atomization_min_parent_seconds max_chapters_per_parent chaptering_mode high_confidence_threshold preferred_playback_rendition fallback_playback_rendition audio_only_allowed")
+var configFields = strings.Fields("username channel_username channel_id mode media_types min_text_length max_age_hours max_results min_duration_minutes max_duration_minutes min_duration_sec initial_atomization_limit chaptering_enabled auto_publish_high_confidence parent_feed_visible preserve_video remove_sponsor_segments min_chapter_minutes min_feed_unit_seconds soft_max_chapter_minutes hard_max_chapter_minutes atomization_min_parent_seconds max_chapters_per_parent chaptering_mode high_confidence_threshold preferred_playback_rendition fallback_playback_rendition audio_only_allowed keep_parent_media_after_atomization")
 var metadataFields = strings.Fields("language languages description author publisher channel_id channel_username username title image_url thumbnail_url website_url")
 
 func has(a []string, k string) bool {
@@ -384,7 +384,7 @@ func checkValue(k string, v any) error {
 }
 func str(v any) string { s, _ := v.(string); return s }
 
-var booleanFields = strings.Fields("active featured passthrough_allowed remux_allowed chaptering_enabled auto_publish_high_confidence parent_feed_visible preserve_video remove_sponsor_segments audio_only_allowed")
+var booleanFields = strings.Fields("active featured passthrough_allowed remux_allowed chaptering_enabled auto_publish_high_confidence parent_feed_visible preserve_video remove_sponsor_segments audio_only_allowed keep_parent_media_after_atomization")
 var numberFields = strings.Fields("sort_order max_height target_bitrate_kbps crf audio_bitrate_kbps audio_channels audio_sample_rate_hz max_width max_frame_rate schema_version thumbnail_offset_seconds thumbnail_max_height max_age_hours max_results min_duration_minutes max_duration_minutes min_duration_sec min_text_length initial_atomization_limit min_chapter_minutes min_feed_unit_seconds soft_max_chapter_minutes hard_max_chapter_minutes atomization_min_parent_seconds max_chapters_per_parent high_confidence_threshold")
 var arrayFields = strings.Fields("keywords languages media_types allowed_input_mime_types")
 

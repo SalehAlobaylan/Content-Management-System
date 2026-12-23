@@ -24,8 +24,9 @@ type MediaAtomizationPolicy struct {
 	HighConfidenceThreshold     float64 `gorm:"type:double precision;default:0.82" json:"high_confidence_threshold"`
 	PreferredPlaybackRendition  string  `gorm:"type:varchar(16);default:'hls'" json:"preferred_playback_rendition"`
 	FallbackPlaybackRendition   string  `gorm:"type:varchar(16);default:'mp4'" json:"fallback_playback_rendition"`
-	AudioOnlyAllowed            bool    `gorm:"default:true" json:"audio_only_allowed"`
-	PrescreenEnabled            bool    `gorm:"not null;default:false" json:"prescreen_enabled"`
+	AudioOnlyAllowed                bool    `gorm:"default:true" json:"audio_only_allowed"`
+	PrescreenEnabled                bool    `gorm:"not null;default:false" json:"prescreen_enabled"`
+	KeepParentMediaAfterAtomization bool    `gorm:"not null;default:false" json:"keep_parent_media_after_atomization"`
 
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"`
@@ -37,23 +38,24 @@ func (MediaAtomizationPolicy) TableName() string {
 
 func DefaultMediaAtomizationPolicy(tenantID string) MediaAtomizationPolicy {
 	return MediaAtomizationPolicy{
-		TenantID:                    tenantID,
-		ChapteringEnabled:           true,
-		AutoPublishHighConfidence:   true,
-		ParentFeedVisible:           false,
-		PreserveVideo:               true,
-		RemoveSponsorSegments:       true,
-		MinChapterMinutes:           5,
-		MinFeedUnitSeconds:          270,
-		SoftMaxChapterMinutes:       30,
-		HardMaxChapterMinutes:       40,
-		AtomizationMinParentSeconds: 2400,
-		MaxChaptersPerParent:        5,
-		ChapteringMode:              "contextual",
-		HighConfidenceThreshold:     0.82,
-		PreferredPlaybackRendition:  "hls",
-		FallbackPlaybackRendition:   "mp4",
-		AudioOnlyAllowed:            true,
-		PrescreenEnabled:            false,
+		TenantID:                        tenantID,
+		ChapteringEnabled:               true,
+		AutoPublishHighConfidence:       true,
+		ParentFeedVisible:               false,
+		PreserveVideo:                   true,
+		RemoveSponsorSegments:           true,
+		MinChapterMinutes:               5,
+		MinFeedUnitSeconds:              270,
+		SoftMaxChapterMinutes:           30,
+		HardMaxChapterMinutes:           40,
+		AtomizationMinParentSeconds:     2400,
+		MaxChaptersPerParent:            5,
+		ChapteringMode:                  "contextual",
+		HighConfidenceThreshold:         0.82,
+		PreferredPlaybackRendition:      "hls",
+		FallbackPlaybackRendition:       "mp4",
+		AudioOnlyAllowed:                true,
+		PrescreenEnabled:                false,
+		KeepParentMediaAfterAtomization: false,
 	}
 }

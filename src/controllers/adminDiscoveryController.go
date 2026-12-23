@@ -2064,9 +2064,10 @@ func defaultMediaAtomizationPolicy() map[string]interface{} {
 		"max_chapters_per_parent":        5,
 		"chaptering_mode":                "contextual",
 		"high_confidence_threshold":      0.82,
-		"preferred_playback_rendition":   "hls",
-		"fallback_playback_rendition":    "mp4",
-		"audio_only_allowed":             true,
+		"preferred_playback_rendition":        "hls",
+		"fallback_playback_rendition":         "mp4",
+		"audio_only_allowed":                  true,
+		"keep_parent_media_after_atomization": false,
 	}
 }
 

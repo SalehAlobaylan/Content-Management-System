@@ -79,9 +79,10 @@ type atomizationPolicy struct {
 	MaxChaptersPerParent        int     `json:"max_chapters_per_parent"`
 	ChapteringMode              string  `json:"chaptering_mode"`
 	HighConfidenceThreshold     float64 `json:"high_confidence_threshold"`
-	PreferredPlaybackRendition  string  `json:"preferred_playback_rendition"`
-	FallbackPlaybackRendition   string  `json:"fallback_playback_rendition"`
-	AudioOnlyAllowed            bool    `json:"audio_only_allowed"`
+	PreferredPlaybackRendition      string  `json:"preferred_playback_rendition"`
+	FallbackPlaybackRendition       string  `json:"fallback_playback_rendition"`
+	AudioOnlyAllowed                bool    `json:"audio_only_allowed"`
+	KeepParentMediaAfterAtomization bool    `json:"keep_parent_media_after_atomization"`
 }
 
 const (
@@ -103,9 +104,10 @@ func defaultAtomizationPolicy() atomizationPolicy {
 		MaxChaptersPerParent:        5,
 		ChapteringMode:              "contextual",
 		HighConfidenceThreshold:     0.82,
-		PreferredPlaybackRendition:  "hls",
-		FallbackPlaybackRendition:   "mp4",
-		AudioOnlyAllowed:            true,
+		PreferredPlaybackRendition:      "hls",
+		FallbackPlaybackRendition:       "mp4",
+		AudioOnlyAllowed:                true,
+		KeepParentMediaAfterAtomization: false,
 	}
 }
 
@@ -124,9 +126,10 @@ func policyFromModel(model models.MediaAtomizationPolicy) atomizationPolicy {
 		MaxChaptersPerParent:        model.MaxChaptersPerParent,
 		ChapteringMode:              model.ChapteringMode,
 		HighConfidenceThreshold:     model.HighConfidenceThreshold,
-		PreferredPlaybackRendition:  model.PreferredPlaybackRendition,
-		FallbackPlaybackRendition:   model.FallbackPlaybackRendition,
-		AudioOnlyAllowed:            model.AudioOnlyAllowed,
+		PreferredPlaybackRendition:      model.PreferredPlaybackRendition,
+		FallbackPlaybackRendition:       model.FallbackPlaybackRendition,
+		AudioOnlyAllowed:                model.AudioOnlyAllowed,
+		KeepParentMediaAfterAtomization: model.KeepParentMediaAfterAtomization,
 	}
 }
 
@@ -156,6 +159,7 @@ func applyAtomizationPolicyConfig(p atomizationPolicy, cfg map[string]interface{
 	p.PreserveVideo = boolConfig(cfg, "preserve_video", p.PreserveVideo)
 	p.RemoveSponsorSegments = boolConfig(cfg, "remove_sponsor_segments", p.RemoveSponsorSegments)
 	p.AudioOnlyAllowed = boolConfig(cfg, "audio_only_allowed", p.AudioOnlyAllowed)
+	p.KeepParentMediaAfterAtomization = boolConfig(cfg, "keep_parent_media_after_atomization", p.KeepParentMediaAfterAtomization)
 	p.MinChapterMinutes = intConfig(cfg, "min_chapter_minutes", p.MinChapterMinutes)
 	p.MinFeedUnitSeconds = intConfig(cfg, "min_feed_unit_seconds", p.MinFeedUnitSeconds)
 	p.SoftMaxChapterMinutes = intConfig(cfg, "soft_max_chapter_minutes", p.SoftMaxChapterMinutes)
@@ -184,9 +188,10 @@ func atomizationPolicyToMap(p atomizationPolicy) map[string]interface{} {
 		"max_chapters_per_parent":        p.MaxChaptersPerParent,
 		"chaptering_mode":                p.ChapteringMode,
 		"high_confidence_threshold":      p.HighConfidenceThreshold,
-		"preferred_playback_rendition":   p.PreferredPlaybackRendition,
-		"fallback_playback_rendition":    p.FallbackPlaybackRendition,
-		"audio_only_allowed":             p.AudioOnlyAllowed,
+		"preferred_playback_rendition":        p.PreferredPlaybackRendition,
+		"fallback_playback_rendition":         p.FallbackPlaybackRendition,
+		"audio_only_allowed":                  p.AudioOnlyAllowed,
+		"keep_parent_media_after_atomization": p.KeepParentMediaAfterAtomization,
 	}
 }
 
@@ -1508,9 +1513,10 @@ type atomizationPolicyPatchRequest struct {
 	MaxChaptersPerParent        *int       `json:"max_chapters_per_parent"`
 	ChapteringMode              *string    `json:"chaptering_mode"`
 	HighConfidenceThreshold     *float64   `json:"high_confidence_threshold"`
-	PreferredPlaybackRendition  *string    `json:"preferred_playback_rendition"`
-	FallbackPlaybackRendition   *string    `json:"fallback_playback_rendition"`
-	AudioOnlyAllowed            *bool      `json:"audio_only_allowed"`
+	PreferredPlaybackRendition      *string    `json:"preferred_playback_rendition"`
+	FallbackPlaybackRendition       *string    `json:"fallback_playback_rendition"`
+	AudioOnlyAllowed                *bool      `json:"audio_only_allowed"`
+	KeepParentMediaAfterAtomization *bool      `json:"keep_parent_media_after_atomization"`
 }
 
 func applyAtomizationPolicyPatch(policy atomizationPolicy, req atomizationPolicyPatchRequest) atomizationPolicy {
@@ -1561,6 +1567,9 @@ func applyAtomizationPolicyPatch(policy atomizationPolicy, req atomizationPolicy
 	}
 	if req.AudioOnlyAllowed != nil {
 		policy.AudioOnlyAllowed = *req.AudioOnlyAllowed
+	}
+	if req.KeepParentMediaAfterAtomization != nil {
+		policy.KeepParentMediaAfterAtomization = *req.KeepParentMediaAfterAtomization
 	}
 	return validateAtomizationPolicy(policy)
 }
@@ -1645,6 +1654,7 @@ func AdminUpdateMediaAtomizationPolicy(c *gin.Context) {
 		model.PreferredPlaybackRendition = updated.PreferredPlaybackRendition
 		model.FallbackPlaybackRendition = updated.FallbackPlaybackRendition
 		model.AudioOnlyAllowed = updated.AudioOnlyAllowed
+		model.KeepParentMediaAfterAtomization = updated.KeepParentMediaAfterAtomization
 		if err := tx.Save(&model).Error; err != nil {
 			return err
 		}
@@ -1809,6 +1819,9 @@ func applyAtomizationPatchToConfig(cfg map[string]interface{}, req atomizationPo
 	}
 	if req.AudioOnlyAllowed != nil {
 		cfg["audio_only_allowed"] = *req.AudioOnlyAllowed
+	}
+	if req.KeepParentMediaAfterAtomization != nil {
+		cfg["keep_parent_media_after_atomization"] = *req.KeepParentMediaAfterAtomization
 	}
 }
 
