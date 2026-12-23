@@ -17,10 +17,10 @@ import (
 
 func normalizeAcquisitionMode(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case models.MediaAcquisitionManual:
-		return models.MediaAcquisitionManual
-	default:
+	case models.MediaAcquisitionAutomatic:
 		return models.MediaAcquisitionAutomatic
+	default:
+		return models.MediaAcquisitionManual
 	}
 }
 
@@ -39,10 +39,13 @@ func shouldAwaitGeneratedSTT(captionPresent, autoEnabled bool, priority int16) b
 }
 
 // ResolveMediaAcquisitionMode applies source override -> tenant default ->
-// automatic code default. It intentionally does not use source APIConfig.
+// manual code default. It intentionally does not use source APIConfig.
 func ResolveMediaAcquisitionMode(db *gorm.DB, item models.ContentItem) string {
-	if item.ParentContentItemID != nil || db == nil || !db.Migrator().HasTable(&models.MediaAcquisitionConfig{}) {
+	if item.ParentContentItemID != nil {
 		return models.MediaAcquisitionAutomatic
+	}
+	if db == nil || !db.Migrator().HasTable(&models.MediaAcquisitionConfig{}) {
+		return models.MediaAcquisitionManual
 	}
 	if item.ContentSourceID != nil {
 		var source models.ContentSource
@@ -54,7 +57,7 @@ func ResolveMediaAcquisitionMode(db *gorm.DB, item models.ContentItem) string {
 	if err := db.Where("tenant_id=?", item.TenantID).First(&config).Error; err == nil {
 		return normalizeAcquisitionMode(config.DefaultMode)
 	}
-	return models.MediaAcquisitionAutomatic
+	return models.MediaAcquisitionManual
 }
 
 // ReadMediaAcquisitionPolicy reports policy provenance without seeding config.
@@ -65,7 +68,7 @@ func ReadMediaAcquisitionPolicy(db *gorm.DB, item models.ContentItem) (string, s
 		return models.MediaAcquisitionAutomatic, "parent_media", nil
 	}
 	if db == nil || !db.Migrator().HasTable(&models.MediaAcquisitionConfig{}) {
-		return models.MediaAcquisitionAutomatic, "code_default", nil
+		return models.MediaAcquisitionManual, "code_default", nil
 	}
 	if item.ContentSourceID != nil {
 		var source models.ContentSource
@@ -85,7 +88,7 @@ func ReadMediaAcquisitionPolicy(db *gorm.DB, item models.ContentItem) (string, s
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", "", err
 	}
-	return models.MediaAcquisitionAutomatic, "code_default", nil
+	return models.MediaAcquisitionManual, "code_default", nil
 }
 
 // HasUsableCaptionArtifact reports whether discovery persisted an actual
@@ -293,6 +296,56 @@ func RequestMediaAcquisition(db *gorm.DB, tenantID string, contentID uuid.UUID, 
 			return fmt.Errorf("media acquisition requires reconciliation before retry")
 		default:
 			return fmt.Errorf("media acquisition cannot start from state %s", request.State)
+		}
+		return nil
+	})
+	return result, err
+}
+
+// HoldMediaAcquisition moves an unstarted queued/deferred root media request
+// back to awaiting_approval so operators can pause individual queued items
+// without cancelling or deleting the episode.
+func HoldMediaAcquisition(db *gorm.DB, tenantID string, contentID uuid.UUID, actor string) (MediaAcquisitionDisposition, error) {
+	result := MediaAcquisitionDisposition{ContentItemID: contentID.String()}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var item models.ContentItem
+		if err := tx.Where("tenant_id=? AND public_id=?", tenantID, contentID).First(&item).Error; err != nil {
+			return err
+		}
+		if item.Type != models.ContentTypeVideo && item.Type != models.ContentTypePodcast {
+			return fmt.Errorf("media acquisition is only available for Pods media")
+		}
+		var request models.ContentStageRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("tenant_id=? AND content_item_id=? AND processing_generation=? AND stage=?", tenantID, contentID, item.ProcessingGeneration, models.ContentStagePodsMediaArtifacts).First(&request).Error; err != nil {
+			return err
+		}
+		result.RequestID = request.PublicID.String()
+		if err := CheckJourneyGeneration(tx, tenantID, contentID); err != nil {
+			return err
+		}
+		switch request.State {
+		case models.ContentStageQueued, models.ContentStageDeferred:
+			now := time.Now().UTC()
+			if err := tx.Model(&request).Updates(map[string]any{
+				"state":         models.ContentStageAwaitingApproval,
+				"not_before_at": nil,
+				"updated_at":    now,
+			}).Error; err != nil {
+				return err
+			}
+			request.State = models.ContentStageAwaitingApproval
+			if err := appendEvent(tx, request, nil, "media_acquisition_held", map[string]any{
+				"actor": actor,
+			}); err != nil {
+				return err
+			}
+			result.State, result.Disposition = request.State, "held"
+		case models.ContentStageAwaitingApproval:
+			result.State, result.Disposition = request.State, "already_held"
+		case models.ContentStageClaimed, models.ContentStageRunning, models.ContentStageVerifying, models.ContentStageVerified:
+			return fmt.Errorf("media acquisition has already started and cannot be held")
+		default:
+			return fmt.Errorf("media acquisition cannot be held from state %s", request.State)
 		}
 		return nil
 	})

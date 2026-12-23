@@ -240,13 +240,15 @@ func GetMediaStudioAutopilotStatus(c *gin.Context) {
 		computeStudioReasonCodeTrust(db, tenantID, models.StudioReviewCodeMergedShort, policy),
 	}
 
-	// Pending proposals are durable across runs. A newer proposal for the same
-	// open chapter supersedes the older draft in the inbox, but neither row is
-	// deleted from the audit-grade ledger.
+	// Pending proposals are durable across runs. Count distinct currently-open
+	// review chapters so the KPI matches ListMediaStudioAutopilotProposals 1-to-1
+	// and never drifts on chapters already resolved outside the inbox.
 	var pendingProposals int64
-	_ = db.Model(&models.MediaStudioAction{}).
-		Where("tenant_id = ? AND unit_type = ? AND status = ? AND proposal IS NOT NULL AND proposal <> 'null'::jsonb AND COALESCE(human_outcome, '') = ''",
+	_ = db.Table("media_studio_actions a").
+		Joins("JOIN chapters ch ON ch.public_id = a.chapter_id AND ch.tenant_id = a.tenant_id AND ch.status = ?", chapterStatusReview).
+		Where("a.tenant_id = ? AND a.unit_type = ? AND a.status = ? AND a.chapter_id IS NOT NULL AND a.proposal IS NOT NULL AND a.proposal <> 'null'::jsonb AND COALESCE(a.human_outcome, '') = ''",
 			tenantID, models.StudioUnitChapterReview, models.StudioActionStatusApprovalRequired).
+		Distinct("a.chapter_id").
 		Count(&pendingProposals).Error
 
 	// Lead relationship (H4): chain is idle when the lead autopilot is off.
@@ -657,12 +659,17 @@ func GetMediaStudioAutopilotAction(c *gin.Context) {
 // studioLatestActionSummary is a compact batched attribution projection for
 // Review, Chapter, and Workbench surfaces (Plan 044 — zero N+1 queries).
 type studioLatestActionSummary struct {
-	ActionID  string    `json:"action_id"`
-	RunID     string    `json:"run_id,omitempty"`
-	Verdict   string    `json:"verdict"`
-	Status    string    `json:"status"`
-	Guardrail string    `json:"guardrail,omitempty"`
-	StartedAt time.Time `json:"started_at"`
+	ActionID           string    `json:"action_id"`
+	RunID              string    `json:"run_id,omitempty"`
+	ChapterID          string    `json:"chapter_id,omitempty"`
+	Verdict            string    `json:"verdict"`
+	ToolName           string    `json:"tool_name,omitempty"`
+	Status             string    `json:"status"`
+	Guardrail          string    `json:"guardrail,omitempty"`
+	Reason             string    `json:"reason,omitempty"`
+	ProposalConfidence *float64  `json:"proposal_confidence,omitempty"`
+	HumanOutcome       string    `json:"human_outcome,omitempty"`
+	StartedAt          time.Time `json:"started_at"`
 }
 
 func loadLatestStudioActionsByChapterIDs(db *gorm.DB, tenantID string, chapterIDs []uuid.UUID) map[uuid.UUID]studioLatestActionSummary {
@@ -671,13 +678,17 @@ func loadLatestStudioActionsByChapterIDs(db *gorm.DB, tenantID string, chapterID
 		return out
 	}
 	var rows []struct {
-		ChapterID uuid.UUID
-		ActionID  uuid.UUID
-		RunID     uuid.UUID
-		Verdict   string
-		Status    string
-		Guardrail string
-		StartedAt time.Time
+		ChapterID          uuid.UUID
+		ActionID           uuid.UUID
+		RunID              uuid.UUID
+		Verdict            string
+		ToolName           string
+		Status             string
+		Guardrail          string
+		Reason             string
+		ProposalConfidence *float64
+		HumanOutcome       string
+		StartedAt          time.Time
 	}
 	_ = db.Raw(`
 		SELECT DISTINCT ON (a.chapter_id)
@@ -685,8 +696,12 @@ func loadLatestStudioActionsByChapterIDs(db *gorm.DB, tenantID string, chapterID
 			a.public_id AS action_id,
 			r.public_id AS run_id,
 			a.verdict,
+			a.tool_name,
 			a.status,
 			a.guardrail,
+			a.reason,
+			a.proposal_confidence,
+			a.human_outcome,
 			a.started_at
 		FROM media_studio_actions a
 		LEFT JOIN media_studio_runs r ON r.id = a.run_id AND r.tenant_id = a.tenant_id
@@ -696,12 +711,17 @@ func loadLatestStudioActionsByChapterIDs(db *gorm.DB, tenantID string, chapterID
 	).Scan(&rows).Error
 	for _, r := range rows {
 		out[r.ChapterID] = studioLatestActionSummary{
-			ActionID:  r.ActionID.String(),
-			RunID:     r.RunID.String(),
-			Verdict:   r.Verdict,
-			Status:    r.Status,
-			Guardrail: r.Guardrail,
-			StartedAt: r.StartedAt,
+			ActionID:           r.ActionID.String(),
+			RunID:              r.RunID.String(),
+			ChapterID:          r.ChapterID.String(),
+			Verdict:            r.Verdict,
+			ToolName:           r.ToolName,
+			Status:             r.Status,
+			Guardrail:          r.Guardrail,
+			Reason:             r.Reason,
+			ProposalConfidence: r.ProposalConfidence,
+			HumanOutcome:       r.HumanOutcome,
+			StartedAt:          r.StartedAt,
 		}
 	}
 	return out

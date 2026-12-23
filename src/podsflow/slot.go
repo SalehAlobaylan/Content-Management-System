@@ -4,6 +4,7 @@ package podsflow
 
 import (
 	"content-management-system/src/models"
+	"content-management-system/src/podscontrol"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -287,4 +288,148 @@ func Resume(tx *gorm.DB, item models.ContentItem) error {
 		item = root
 	}
 	return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&Disposition{item.TenantID, item.PublicID, item.ProcessingGeneration, "active", "operator resumed", time.Now().UTC()}).Error
+}
+
+const (
+	PhaseMedia       = "media"
+	PhaseTranscript  = "transcript"
+	PhaseAtomization = "atomization"
+	PhaseEnrichment  = "enrichment"
+)
+
+// PhaseForStage maps a pods content stage to its independent execution phase.
+// Heavy local/GPU phases (media, transcript, atomization) each run as a
+// per-phase singleton (1 active episode per phase) so episodes pipeline across
+// phases without overwhelming yt-dlp, Whisper, or FFmpeg. Enrichment stages
+// (embeddings + LLM metadata) are governed by the workload governor and never
+// block or wait on heavy phases.
+func PhaseForStage(stage string) string {
+	switch stage {
+	case models.ContentStagePodsMediaArtifacts:
+		return PhaseMedia
+	case models.ContentStagePodsTranscript:
+		return PhaseTranscript
+	case models.ContentStagePodsAtomization:
+		return PhaseAtomization
+	case models.ContentStagePodsTextEmbedding,
+		models.ContentStagePodsCaptionReembedding,
+		models.ContentStagePodsImageEmbedding,
+		models.ContentStagePodsLLMMetadata:
+		return PhaseEnrichment
+	default:
+		return PhaseAtomization
+	}
+}
+
+// AcquirePhase enforces a singleton execution slot per heavy phase (media,
+// transcript, atomization) while allowing independent phases to run in
+// parallel across different episodes. Must run inside the caller transaction.
+func AcquirePhase(tx *gorm.DB, item models.ContentItem, phase string) (bool, error) {
+	root := item
+	if item.ParentContentItemID != nil {
+		root = models.ContentItem{}
+		if err := tx.Where("tenant_id=? AND public_id=?", item.TenantID, item.ParentContentItemID).First(&root).Error; err != nil {
+			return false, err
+		}
+		var current int64
+		if err := tx.Model(&models.AtomizationGeneration{}).Where("tenant_id=? AND parent_content_item_id=? AND processing_generation=? AND state<>'superseded' AND public_id::text=(SELECT metadata->>'atomization_generation_id' FROM content_items WHERE tenant_id=? AND public_id=?)", root.TenantID, root.PublicID, root.ProcessingGeneration, item.TenantID, item.PublicID).Count(&current).Error; err != nil {
+			return false, err
+		}
+		if current != 1 {
+			return false, nil
+		}
+	}
+	var prior Disposition
+	if err := tx.Where("tenant_id=? AND root_content_item_id=? AND processing_generation=?", root.TenantID, root.PublicID, root.ProcessingGeneration).First(&prior).Error; err == nil && prior.Disposition != "active" {
+		return false, nil
+	} else if err != nil && err != gorm.ErrRecordNotFound {
+		return false, err
+	}
+	if phase == PhaseEnrichment {
+		return true, nil
+	}
+	if ctrl, err := podscontrol.Read(tx, root.TenantID); err == nil && !ctrl.PhaseSingletonEnabled {
+		return true, tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&Disposition{root.TenantID, root.PublicID, root.ProcessingGeneration, "active", "admitted:" + phase + ":concurrent", time.Now().UTC()}).Error
+	}
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "pods_phase:"+phase).Error; err != nil {
+			return false, err
+		}
+	}
+	activeStates := []string{"claimed", "running", "verifying", "uncertain", "reconciling"}
+	var busy int64
+	switch phase {
+	case PhaseMedia:
+		if err := tx.Table("content_stage_requests r").
+			Joins("JOIN content_items i ON i.public_id=r.content_item_id AND i.tenant_id=r.tenant_id").
+			Where("r.lane='pods' AND r.stage=? AND r.state IN ? AND NOT (i.tenant_id=? AND COALESCE(i.parent_content_item_id,i.public_id)=?)",
+				models.ContentStagePodsMediaArtifacts, activeStates, root.TenantID, root.PublicID).
+			Count(&busy).Error; err != nil {
+			return false, err
+		}
+		if busy > 0 {
+			return false, nil
+		}
+		if err := tx.Model(&models.MediaArtifactManifest{}).
+			Where("state IN ? AND deleted_at IS NULL AND NOT (tenant_id=? AND parent_content_item_id=?)",
+				[]string{"uploading", "uploaded", "uncertain"}, root.TenantID, root.PublicID).
+			Count(&busy).Error; err != nil {
+			return false, err
+		}
+		if busy > 0 {
+			return false, nil
+		}
+	case PhaseTranscript:
+		if err := tx.Table("content_stage_requests r").
+			Joins("JOIN content_items i ON i.public_id=r.content_item_id AND i.tenant_id=r.tenant_id").
+			Where("r.lane='pods' AND r.stage=? AND r.state IN ? AND NOT (i.tenant_id=? AND COALESCE(i.parent_content_item_id,i.public_id)=?)",
+				models.ContentStagePodsTranscript, activeStates, root.TenantID, root.PublicID).
+			Count(&busy).Error; err != nil {
+			return false, err
+		}
+		if busy > 0 {
+			return false, nil
+		}
+		if err := tx.Table("transcription_segment_units u").
+			Joins("JOIN transcription_generations g ON g.public_id=u.generation_id AND g.tenant_id=u.tenant_id").
+			Where("u.state IN ? AND NOT (g.tenant_id=? AND g.content_item_id=?)",
+				[]string{"claimed", "running", "verifying", "uncertain"}, root.TenantID, root.PublicID).
+			Count(&busy).Error; err != nil {
+			return false, err
+		}
+		if busy > 0 {
+			return false, nil
+		}
+	case PhaseAtomization:
+		if err := tx.Table("content_stage_requests r").
+			Joins("JOIN content_items i ON i.public_id=r.content_item_id AND i.tenant_id=r.tenant_id").
+			Where("r.lane='pods' AND r.stage=? AND r.state IN ? AND NOT (i.tenant_id=? AND COALESCE(i.parent_content_item_id,i.public_id)=?)",
+				models.ContentStagePodsAtomization, activeStates, root.TenantID, root.PublicID).
+			Count(&busy).Error; err != nil {
+			return false, err
+		}
+		if busy > 0 {
+			return false, nil
+		}
+		if err := tx.Model(&models.AtomizationWorkRequest{}).
+			Where("state IN ? AND NOT (tenant_id=? AND parent_content_item_id=?)",
+				[]string{"claimed", "running", "verifying", "uncertain"}, root.TenantID, root.PublicID).
+			Count(&busy).Error; err != nil {
+			return false, err
+		}
+		if busy > 0 {
+			return false, nil
+		}
+		if err := tx.Table("atomization_chapter_units u").
+			Joins("JOIN atomization_generations g ON g.public_id=u.generation_id AND g.tenant_id=u.tenant_id").
+			Where("u.state IN ? AND NOT (g.tenant_id=? AND g.parent_content_item_id=?)",
+				[]string{"claimed", "running", "verifying", "uncertain"}, root.TenantID, root.PublicID).
+			Count(&busy).Error; err != nil {
+			return false, err
+		}
+		if busy > 0 {
+			return false, nil
+		}
+	}
+	return true, tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&Disposition{root.TenantID, root.PublicID, root.ProcessingGeneration, "active", "admitted:" + phase, time.Now().UTC()}).Error
 }

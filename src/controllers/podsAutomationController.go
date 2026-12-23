@@ -26,7 +26,7 @@ func GetPodsAutomation(c *gin.Context) {
 		c.JSON(503, gin.H{"message": "Pods pipeline controls are unavailable"})
 		return
 	}
-	acquisition := models.MediaAcquisitionConfig{DefaultMode: models.MediaAcquisitionAutomatic}
+	acquisition := models.MediaAcquisitionConfig{DefaultMode: models.MediaAcquisitionManual}
 	if err := db.Where("tenant_id=?", p.TenantID).First(&acquisition).Error; err != nil && err != gorm.ErrRecordNotFound {
 		c.JSON(503, gin.H{"message": "Processing settings are unavailable"})
 		return
@@ -61,12 +61,15 @@ func GetPodsAutomation(c *gin.Context) {
 		c.JSON(503, gin.H{"message": "Pods processing readiness is unavailable"})
 		return
 	}
-	ready := mode == models.ContentStageCutoverDurableRequired && supply.RequireDurableAdmission(db, p.TenantID, models.SourceCategoryMedia) == nil
+	sourceAdmissionReady := supply.RequireDurableAdmission(db, p.TenantID, models.SourceCategoryMedia) == nil
+	ready := mode == models.ContentStageCutoverDurableRequired && sourceAdmissionReady
 	c.Header("Cache-Control", "no-store")
 	c.JSON(200, gin.H{
-		"paused":  !control.SchedulingEnabled || !control.ExecutionEnabled,
-		"version": podscontrol.Version(control), "environment": os.Getenv("WAHB_ENVIRONMENT_ID"), "tenant_id": p.TenantID,
+		"paused":                  !control.SchedulingEnabled || !control.ExecutionEnabled,
+		"phase_singleton_enabled": control.PhaseSingletonEnabled,
+		"version":                 podscontrol.Version(control), "environment": os.Getenv("WAHB_ENVIRONMENT_ID"), "tenant_id": p.TenantID,
 		"can_manage": p.HasPermission("aggregation:manage"), "ready": ready,
+		"cutover_mode": mode, "source_admission_ready": sourceAdmissionReady,
 		"active_sources": activeSources, "active_steps": activity.ClaimedSteps + activity.RunningSteps,
 		"queued_steps": activity.QueuedSteps, "active_source_runs": activity.AdmittedSourceRuns + activity.RunningSourceRuns,
 		"activity": activity, "observed_at": time.Now().UTC(), "pause_reason": control.Reason,
@@ -82,13 +85,14 @@ func UpdatePodsAutomation(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Paused          *bool  `json:"paused"`
-		ExpectedVersion string `json:"expected_version"`
+		Paused                *bool  `json:"paused"`
+		PhaseSingletonEnabled *bool  `json:"phase_singleton_enabled"`
+		ExpectedVersion       string `json:"expected_version"`
 	}
 	decoder := json.NewDecoder(io.LimitReader(c.Request.Body, 4096))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&req) != nil || req.Paused == nil || len(req.ExpectedVersion) != 64 {
-		c.JSON(400, gin.H{"message": "Paused state and current control version are required"})
+	if decoder.Decode(&req) != nil || (req.Paused == nil && req.PhaseSingletonEnabled == nil) || len(req.ExpectedVersion) != 64 {
+		c.JSON(400, gin.H{"message": "At least one control change (paused or phase_singleton_enabled) and current control version are required"})
 		return
 	}
 	var extra any
@@ -97,19 +101,31 @@ func UpdatePodsAutomation(c *gin.Context) {
 		return
 	}
 	db := c.MustGet("db").(*gorm.DB).WithContext(c.Request.Context())
-	if !*req.Paused {
+	if req.Paused != nil && !*req.Paused {
 		mode, err := contentstage.CutoverMode(db, p.TenantID, models.ContentStageLanePods)
 		if err != nil || mode != models.ContentStageCutoverDurableRequired || supply.RequireDurableAdmission(db, p.TenantID, models.SourceCategoryMedia) != nil {
 			c.JSON(409, gin.H{"message": "Pods processing must be provisioned before the pipeline can resume"})
 			return
 		}
 	}
-	enabled := !*req.Paused
-	reason := "resumed_from_pods_automation"
-	if *req.Paused {
-		reason = "paused_from_pods_automation"
+	var enabledPtr *bool
+	reason := "updated_from_pods_automation"
+	if req.Paused != nil {
+		enabled := !*req.Paused
+		enabledPtr = &enabled
+		if *req.Paused {
+			reason = "paused_from_pods_automation"
+		} else {
+			reason = "resumed_from_pods_automation"
+		}
+	} else if req.PhaseSingletonEnabled != nil {
+		if *req.PhaseSingletonEnabled {
+			reason = "enabled_phase_singleton_from_media_studio"
+		} else {
+			reason = "disabled_phase_singleton_from_media_studio"
+		}
 	}
-	_, err := contentstage.UpdateControl(db, p.TenantID, models.ContentStageLanePods, p.Email, &enabled, &enabled, nil, nil, reason, req.ExpectedVersion)
+	_, err := contentstage.UpdateControlWithSingleton(db, p.TenantID, models.ContentStageLanePods, p.Email, enabledPtr, enabledPtr, nil, nil, req.PhaseSingletonEnabled, reason, req.ExpectedVersion)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, podscontrol.ErrChanged) {

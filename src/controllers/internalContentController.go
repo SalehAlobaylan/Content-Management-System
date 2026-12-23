@@ -1714,87 +1714,100 @@ func InternalUpdateContentEmbedding(c *gin.Context) {
 		}
 	}
 
-	if err := db.Transaction(func(tx *gorm.DB) error {
-		if err := lockEmbeddingWrite(tx, EmbeddingSpaceText); err != nil {
-			return err
-		}
-		var stageRequest models.ContentStageRequest
-		var stageAttempt models.ContentStageAttempt
-		stageKey := models.ContentStageNewsTextEmbedding
-		if item.Type == models.ContentTypeVideo || item.Type == models.ContentTypePodcast {
-			stageKey = models.ContentStagePodsTextEmbedding
-			if req.ContentStage != nil {
-				requestID, parseErr := uuid.Parse(req.ContentStage.RequestID)
-				if parseErr != nil {
-					return parseErr
+	const maxTxAttempts = 3
+	var txErr error
+	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
+		txErr = db.Transaction(func(tx *gorm.DB) error {
+			if err := lockEmbeddingWrite(tx, EmbeddingSpaceText); err != nil {
+				return err
+			}
+			var stageRequest models.ContentStageRequest
+			var stageAttempt models.ContentStageAttempt
+			stageKey := models.ContentStageNewsTextEmbedding
+			if item.Type == models.ContentTypeVideo || item.Type == models.ContentTypePodcast {
+				stageKey = models.ContentStagePodsTextEmbedding
+				if req.ContentStage != nil {
+					requestID, parseErr := uuid.Parse(req.ContentStage.RequestID)
+					if parseErr != nil {
+						return parseErr
+					}
+					var requestedStage models.ContentStageRequest
+					if err := tx.Where("public_id=? AND content_item_id=?", requestID, id).First(&requestedStage).Error; err != nil {
+						return err
+					}
+					if requestedStage.Stage == models.ContentStagePodsCaptionReembedding {
+						stageKey = models.ContentStagePodsCaptionReembedding
+					}
 				}
-				var requestedStage models.ContentStageRequest
-				if err := tx.Where("public_id=? AND content_item_id=?", requestID, id).First(&requestedStage).Error; err != nil {
+			}
+			if req.EmbeddingCampaign != nil && (req.ContentStage != nil || req.ArtifactRecovery != nil || req.PipelineRepair != nil) {
+				return fmt.Errorf("embedding campaign correlation cannot be combined with other writers")
+			}
+			if err := requireNormalStageCorrelation(tx, item, stageKey, req.ContentStage, req.ArtifactRecovery != nil || req.PipelineRepair != nil || req.EmbeddingCampaign != nil); err != nil {
+				return err
+			}
+			if req.ContentStage != nil {
+				var err error
+				stageRequest, stageAttempt, err = contentstage.AuthorizeWriteback(tx, id, req.ContentStage.correlation(), stageKey)
+				if err != nil {
 					return err
 				}
-				if requestedStage.Stage == models.ContentStagePodsCaptionReembedding {
-					stageKey = models.ContentStagePodsCaptionReembedding
+			}
+			if req.PipelineRepair != nil {
+				if err := pipeline.AuthorizeTextEmbeddingWriteback(tx, id, req.PipelineRepair.correlation()); err != nil {
+					return err
 				}
 			}
-		}
-		if req.EmbeddingCampaign != nil && (req.ContentStage != nil || req.ArtifactRecovery != nil || req.PipelineRepair != nil) {
-			return fmt.Errorf("embedding campaign correlation cannot be combined with other writers")
-		}
-		if err := requireNormalStageCorrelation(tx, item, stageKey, req.ContentStage, req.ArtifactRecovery != nil || req.PipelineRepair != nil || req.EmbeddingCampaign != nil); err != nil {
-			return err
-		}
-		if req.ContentStage != nil {
-			var err error
-			stageRequest, stageAttempt, err = contentstage.AuthorizeWriteback(tx, id, req.ContentStage.correlation(), stageKey)
-			if err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("tenant_id=? AND public_id=?", item.TenantID, item.PublicID).First(&item).Error; err != nil {
 				return err
 			}
-		}
-		if req.PipelineRepair != nil {
-			if err := pipeline.AuthorizeTextEmbeddingWriteback(tx, id, req.PipelineRepair.correlation()); err != nil {
+			if req.Model == "" {
+				return fmt.Errorf("embedding model label is required")
+			}
+			if reason, blocked := fenceEmbeddingWrite(tx, EmbeddingSpaceText, spaceid.RecipeContentText, req.SpaceID, req.ProducerID); blocked {
+				return fmt.Errorf("writer_regression: %s", reason)
+			}
+			if err := authorizeEmbeddingCampaignWrite(tx, item, "content_text", req.EmbeddingCampaign, req.SpaceID, req.ProducerID); err != nil {
 				return err
 			}
+			if err := validateCampaignEmbeddingInput(tx, &item, "content_text", req.EmbeddingCampaign); err != nil {
+				return err
+			}
+			if err := checkContentLifecycleMutation(tx, item); err != nil {
+				return err
+			}
+			vec := pgvector.NewVector(req.Embedding)
+			item.Embedding = &vec
+			item.EmbeddingModel = stampOrNil(req.Model)
+			item.EmbeddingSpaceID = stampOrNil(req.SpaceID)
+			item.EmbeddingProducerID = stampOrNil(req.ProducerID)
+			if len(req.TopicTags) > 0 {
+				item.TopicTags = req.TopicTags
+			}
+			if err := tx.Save(&item).Error; err != nil {
+				return err
+			}
+			if err := appendItemProcessingEvent(tx, item, "text_embedding", "completed", "enrichment", "text_embedding_persisted", map[string]interface{}{"model": req.Model}); err != nil {
+				return err
+			}
+			if req.ArtifactRecovery != nil {
+				return artifacts.RecordPersistence(tx, recoveryRequest, recoveryAttempt, req.ArtifactRecovery.correlation(), map[string]any{"model": req.Model, "space_id": req.SpaceID})
+			}
+			if req.ContentStage != nil {
+				return contentstage.RecordPersistence(tx, stageRequest, stageAttempt, req.ContentStage.correlation(), models.ContentStageOwnerEnrichment, req.ProducerID, map[string]any{"model": req.Model, "space_id": req.SpaceID, "producer_id": req.ProducerID})
+			}
+			return nil
+		})
+		if txErr == nil {
+			break
 		}
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("tenant_id=? AND public_id=?", item.TenantID, item.PublicID).First(&item).Error; err != nil {
-			return err
+		if attempt < maxTxAttempts && (strings.Contains(txErr.Error(), "SQLSTATE 40P01") || strings.Contains(txErr.Error(), "SQLSTATE 40001")) {
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+			continue
 		}
-		if req.Model == "" {
-			return fmt.Errorf("embedding model label is required")
-		}
-		if reason, blocked := fenceEmbeddingWrite(tx, EmbeddingSpaceText, spaceid.RecipeContentText, req.SpaceID, req.ProducerID); blocked {
-			return fmt.Errorf("writer_regression: %s", reason)
-		}
-		if err := authorizeEmbeddingCampaignWrite(tx, item, "content_text", req.EmbeddingCampaign, req.SpaceID, req.ProducerID); err != nil {
-			return err
-		}
-		if err := validateCampaignEmbeddingInput(tx, &item, "content_text", req.EmbeddingCampaign); err != nil {
-			return err
-		}
-		if err := checkContentLifecycleMutation(tx, item); err != nil {
-			return err
-		}
-		vec := pgvector.NewVector(req.Embedding)
-		item.Embedding = &vec
-		item.EmbeddingModel = stampOrNil(req.Model)
-		item.EmbeddingSpaceID = stampOrNil(req.SpaceID)
-		item.EmbeddingProducerID = stampOrNil(req.ProducerID)
-		if len(req.TopicTags) > 0 {
-			item.TopicTags = req.TopicTags
-		}
-		if err := tx.Save(&item).Error; err != nil {
-			return err
-		}
-		if err := appendItemProcessingEvent(tx, item, "text_embedding", "completed", "enrichment", "text_embedding_persisted", map[string]interface{}{"model": req.Model}); err != nil {
-			return err
-		}
-		if req.ArtifactRecovery != nil {
-			return artifacts.RecordPersistence(tx, recoveryRequest, recoveryAttempt, req.ArtifactRecovery.correlation(), map[string]any{"model": req.Model, "space_id": req.SpaceID})
-		}
-		if req.ContentStage != nil {
-			return contentstage.RecordPersistence(tx, stageRequest, stageAttempt, req.ContentStage.correlation(), models.ContentStageOwnerEnrichment, req.ProducerID, map[string]any{"model": req.Model, "space_id": req.SpaceID, "producer_id": req.ProducerID})
-		}
-		return nil
-	}); err != nil {
+		break
+	}
+	if err := txErr; err != nil {
 		if strings.HasPrefix(err.Error(), "writer_regression:") || req.EmbeddingCampaign != nil {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "embedding_write_rejected"})
 			return

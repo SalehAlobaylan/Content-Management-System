@@ -13,7 +13,15 @@ import (
 var ErrChanged = errors.New("Pods pipeline settings changed; refresh before applying")
 
 func Default(tenant string) models.ContentStageControl {
-	return models.ContentStageControl{TenantID: tenant, Lane: models.ContentStageLanePods, SchedulingEnabled: true, ExecutionEnabled: true, OptionalMetadataEnabled: true, TranscriptExecutionEnabled: true}
+	return models.ContentStageControl{
+		TenantID:                   tenant,
+		Lane:                       models.ContentStageLanePods,
+		SchedulingEnabled:          true,
+		ExecutionEnabled:           true,
+		OptionalMetadataEnabled:    true,
+		TranscriptExecutionEnabled: true,
+		PhaseSingletonEnabled:      true,
+	}
 }
 
 func Read(db *gorm.DB, tenant string) (models.ContentStageControl, error) {
@@ -26,7 +34,7 @@ func Read(db *gorm.DB, tenant string) (models.ContentStageControl, error) {
 }
 
 func Version(value models.ContentStageControl) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%t/%t/%t/%t/%s", value.TenantID, value.SchedulingEnabled, value.ExecutionEnabled, value.OptionalMetadataEnabled, value.TranscriptExecutionEnabled, value.UpdatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z")))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%t/%t/%t/%t/%t/%s", value.TenantID, value.SchedulingEnabled, value.ExecutionEnabled, value.OptionalMetadataEnabled, value.TranscriptExecutionEnabled, value.PhaseSingletonEnabled, value.UpdatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z")))))
 }
 
 func Lock(db *gorm.DB, tenant string, exclusive bool) error {

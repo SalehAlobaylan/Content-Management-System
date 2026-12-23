@@ -231,6 +231,7 @@ func SetupAdminAuthRoutes(router *gin.Engine, db *gorm.DB) {
 	adminGroup.PATCH("/media/automation", perm("aggregation", "manage"), controllers.UpdatePodsAutomation)
 	adminGroup.PATCH("/media-acquisition/config", perm("content", "write"), controllers.UpdateMediaAcquisitionConfig)
 	adminGroup.POST("/media-acquisition/items/:id/request", perm("content", "write"), controllers.JourneyMutationVersion, controllers.RequestMediaAcquisition)
+	adminGroup.POST("/media-acquisition/items/:id/hold", perm("content", "write"), controllers.JourneyMutationVersion, controllers.HoldMediaAcquisition)
 	adminGroup.POST("/media-acquisition/requests", perm("content", "write"), controllers.BulkRequestMediaAcquisition)
 	adminGroup.GET("/content-stages/health", perm("aggregation", "read"), controllers.AdminGetContentStageHealth)
 	adminGroup.GET("/content-stages/items/:id/trace", perm("aggregation", "read"), controllers.AdminGetContentStageTrace)

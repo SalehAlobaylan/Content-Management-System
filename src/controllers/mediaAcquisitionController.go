@@ -16,7 +16,7 @@ import (
 )
 
 func getMediaAcquisitionConfig(db *gorm.DB, tenantID string) (models.MediaAcquisitionConfig, error) {
-	value := models.MediaAcquisitionConfig{TenantID: tenantID, DefaultMode: models.MediaAcquisitionAutomatic, PodsSourceRunItemLimit: 10, UpdatedBy: "system"}
+	value := models.MediaAcquisitionConfig{TenantID: tenantID, DefaultMode: models.MediaAcquisitionManual, PodsSourceRunItemLimit: 10, UpdatedBy: "system"}
 	err := db.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "tenant_id"}}, DoNothing: true}).Create(&value).Error
 	if err != nil {
 		return value, err
@@ -145,6 +145,28 @@ func RequestMediaAcquisition(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusAccepted, gin.H{"data": result, "message": "Media acquisition request accepted"})
+}
+
+func HoldMediaAcquisition(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Invalid content ID", Code: "INVALID_ID"})
+		return
+	}
+	result, err := contentstage.HoldMediaAcquisition(c.MustGet("db").(*gorm.DB), principal.TenantID, id, principal.Email)
+	if err != nil {
+		status := http.StatusConflict
+		if err == gorm.ErrRecordNotFound {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, authErrorResponse{Message: err.Error(), Code: "MEDIA_ACQUISITION_HOLD_REJECTED"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": result, "message": "Media acquisition returned to awaiting download"})
 }
 
 func BulkRequestMediaAcquisition(c *gin.Context) {

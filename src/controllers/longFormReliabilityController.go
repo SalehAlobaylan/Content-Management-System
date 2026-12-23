@@ -851,7 +851,7 @@ func claimTranscriptionUnit(db *gorm.DB, owner string) (*models.TranscriptionSeg
 		if err := checkContentLifecycleMutation(tx, root); err != nil {
 			return err
 		}
-		admitted, err := podsflow.Acquire(tx, root)
+		admitted, err := podsflow.AcquirePhase(tx, root, podsflow.PhaseTranscript)
 		if err != nil {
 			return err
 		}
@@ -1607,7 +1607,7 @@ func claimAtomizationUnit(db *gorm.DB, owner string, generationID string) (*mode
 		if err := checkContentLifecycleMutation(tx, root); err != nil {
 			return err
 		}
-		admitted, err := podsflow.Acquire(tx, root)
+		admitted, err := podsflow.AcquirePhase(tx, root, podsflow.PhaseAtomization)
 		if err != nil {
 			return err
 		}

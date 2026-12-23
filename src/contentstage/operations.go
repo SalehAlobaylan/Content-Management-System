@@ -157,6 +157,10 @@ func Health(db *gorm.DB, tenantID string) ([]LaneHealth, error) {
 }
 
 func UpdateControl(db *gorm.DB, tenantID, lane, actor string, scheduling, execution, optionalMetadata, transcript *bool, reason string, expectedVersion ...string) (models.ContentStageControl, error) {
+	return UpdateControlWithSingleton(db, tenantID, lane, actor, scheduling, execution, optionalMetadata, transcript, nil, reason, expectedVersion...)
+}
+
+func UpdateControlWithSingleton(db *gorm.DB, tenantID, lane, actor string, scheduling, execution, optionalMetadata, transcript, phaseSingleton *bool, reason string, expectedVersion ...string) (models.ContentStageControl, error) {
 	if lane != models.ContentStageLaneNews && lane != models.ContentStageLanePods {
 		return models.ContentStageControl{}, fmt.Errorf("invalid lane")
 	}
@@ -171,7 +175,15 @@ func UpdateControl(db *gorm.DB, tenantID, lane, actor string, scheduling, execut
 			if err != gorm.ErrRecordNotFound {
 				return err
 			}
-			value = models.ContentStageControl{TenantID: tenantID, Lane: lane, SchedulingEnabled: true, ExecutionEnabled: true, OptionalMetadataEnabled: true, TranscriptExecutionEnabled: true}
+			value = models.ContentStageControl{
+				TenantID:                   tenantID,
+				Lane:                       lane,
+				SchedulingEnabled:          true,
+				ExecutionEnabled:           true,
+				OptionalMetadataEnabled:    true,
+				TranscriptExecutionEnabled: true,
+				PhaseSingletonEnabled:      true,
+			}
 		}
 		if len(expectedVersion) > 0 && podscontrol.Version(value) != expectedVersion[0] {
 			return podscontrol.ErrChanged
@@ -188,9 +200,12 @@ func UpdateControl(db *gorm.DB, tenantID, lane, actor string, scheduling, execut
 		if transcript != nil {
 			value.TranscriptExecutionEnabled = *transcript
 		}
+		if phaseSingleton != nil {
+			value.PhaseSingletonEnabled = *phaseSingleton
+		}
 		value.Reason, value.UpdatedBy = strings.TrimSpace(reason), actor
 		value.UpdatedAt = time.Now().UTC()
-		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "tenant_id"}, {Name: "lane"}}, DoUpdates: clause.AssignmentColumns([]string{"scheduling_enabled", "execution_enabled", "optional_metadata_enabled", "transcript_execution_enabled", "reason", "updated_by", "updated_at"})}).Create(&value).Error
+		return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "tenant_id"}, {Name: "lane"}}, DoUpdates: clause.AssignmentColumns([]string{"scheduling_enabled", "execution_enabled", "optional_metadata_enabled", "transcript_execution_enabled", "phase_singleton_enabled", "reason", "updated_by", "updated_at"})}).Create(&value).Error
 	})
 	return value, err
 }
@@ -232,14 +247,20 @@ func Promote(db *gorm.DB, tenantID, lane, mode, actor, verificationDigest string
 
 func QualificationDigest(db *gorm.DB, tenantID, lane string) (string, error) {
 	var total, unresolved int64
-	base := currentStageRequests(db, tenantID, lane).Where("csr.blocking_scope<>?", models.ContentStageBlockingOptional)
+	nonBlockingTerminal := []string{
+		models.ContentStageVerified,
+		models.ContentStageAwaitingApproval,
+		models.ContentStageCancelled,
+		models.ContentStageSuperseded,
+	}
+	base := currentStageRequests(db, tenantID, lane).Where("csr.blocking_scope<>? AND csr.state NOT IN ?", models.ContentStageBlockingOptional, []string{models.ContentStageAwaitingApproval, models.ContentStageCancelled, models.ContentStageSuperseded})
 	if err := base.Count(&total).Error; err != nil {
 		return "", err
 	}
 	if total == 0 {
 		return "", fmt.Errorf("shadow qualification has no required-stage evidence")
 	}
-	if err := currentStageRequests(db, tenantID, lane).Where("csr.blocking_scope<>? AND csr.state<>?", models.ContentStageBlockingOptional, models.ContentStageVerified).Count(&unresolved).Error; err != nil {
+	if err := currentStageRequests(db, tenantID, lane).Where("csr.blocking_scope<>? AND csr.state NOT IN ?", models.ContentStageBlockingOptional, nonBlockingTerminal).Count(&unresolved).Error; err != nil {
 		return "", err
 	}
 	if unresolved != 0 {

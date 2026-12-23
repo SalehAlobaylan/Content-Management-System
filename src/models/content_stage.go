@@ -178,6 +178,7 @@ type ContentStageControl struct {
 	ExecutionEnabled           bool      `json:"execution_enabled"`
 	OptionalMetadataEnabled    bool      `json:"optional_metadata_enabled"`
 	TranscriptExecutionEnabled bool      `json:"transcript_execution_enabled"`
+	PhaseSingletonEnabled      bool      `gorm:"not null;default:true" json:"phase_singleton_enabled"`
 	Reason                     string    `json:"reason,omitempty"`
 	UpdatedBy                  string    `json:"updated_by"`
 	CreatedAt                  time.Time `json:"created_at"`

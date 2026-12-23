@@ -390,6 +390,57 @@ type atomizationInputResponse struct {
 	SponsorSegments  []sponsorSegment       `json:"sponsor_segments,omitempty"`
 	ExistingChapters []studioChapterDTO     `json:"existing_chapters"`
 	ProviderChapters json.RawMessage        `json:"provider_chapters"`
+	BucketDemand     map[string]float64     `json:"bucket_demand,omitempty"`
+}
+
+// computeDurationBucketDeficits returns a normalized 0..1 deficit score per
+// standard duration bucket ("5","10","15","20","30","40") based on the tenant's
+// currently visible feed inventory. Starved shelves (e.g. 30m/40m with 0 items)
+// score 1.0 while the most populated shelf scores 0.0, allowing the chapter
+// grouping optimizer to naturally steer long episodes toward under-served durations.
+func computeDurationBucketDeficits(db *gorm.DB, tenantID string) map[string]float64 {
+	if db == nil {
+		return nil
+	}
+	buckets := []string{"5", "10", "15", "20", "30", "40"}
+	type bucketCountRow struct {
+		Bucket string `gorm:"column:bucket"`
+		Count  int64  `gorm:"column:count"`
+	}
+	var rows []bucketCountRow
+	if err := db.Model(&models.ContentItem{}).
+		Select("duration_bucket AS bucket, COUNT(*) AS count").
+		Where("tenant_id = ? AND is_feed_unit = TRUE AND feed_visibility = 'visible' AND status = ? AND type IN ? AND duration_bucket IS NOT NULL",
+			tenantID, models.ContentStatusReady, []models.ContentType{models.ContentTypeVideo, models.ContentTypePodcast}).
+		Group("duration_bucket").
+		Scan(&rows).Error; err != nil {
+		return nil
+	}
+	counts := make(map[string]int64, len(buckets))
+	var maxCount int64
+	for _, r := range rows {
+		b := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(r.Bucket), "m"))
+		counts[b] += r.Count
+		if counts[b] > maxCount {
+			maxCount = counts[b]
+		}
+	}
+	if maxCount == 0 {
+		return nil
+	}
+	deficits := make(map[string]float64, len(buckets))
+	for _, b := range buckets {
+		ratio := float64(counts[b]) / float64(maxCount)
+		deficit := 1.0 - ratio
+		if deficit < 0 {
+			deficit = 0
+		}
+		if deficit > 1 {
+			deficit = 1
+		}
+		deficits[b] = math.Round(deficit*1000) / 1000
+	}
+	return deficits
 }
 
 func InternalListAtomizationCandidates(c *gin.Context) {
@@ -642,6 +693,7 @@ func InternalGetAtomizationInput(c *gin.Context) {
 		Transcript:      transcriptDTO, Segments: segments,
 		SponsorSegments: meta.SponsorSegments, ExistingChapters: existing,
 		ProviderChapters: providerChapters,
+		BucketDemand:     computeDurationBucketDeficits(db, item.TenantID),
 	})
 }
 
@@ -2972,6 +3024,10 @@ type mediaAtomizationPipelineItem struct {
 	GenerationID                 *string              `json:"generation_id"`
 	CurrentFailure               *string              `json:"current_failure"`
 	CurrentFailureSummary        *string              `json:"current_failure_summary"`
+	DeferredFailureClass         *string              `json:"deferred_failure_class,omitempty"`
+	DeferredFailureSummary       *string              `json:"deferred_failure_summary,omitempty"`
+	DeferredNotBeforeAt          *time.Time           `json:"deferred_not_before_at,omitempty"`
+	ActiveStageAttemptCount      int64                `json:"active_stage_attempt_count,omitempty"`
 	HistoricalFailureCount       int64                `json:"historical_failure_count"`
 	ExpectedChapterCount         int64                `json:"expected_chapter_count"`
 	VerifiedChapterCount         int64                `json:"verified_chapter_count"`
@@ -3069,7 +3125,20 @@ func pipelineQueryFilters(c *gin.Context) map[string]string {
 }
 
 func mediaPipelineQuery(tenant string, filters map[string]string) (string, []interface{}) {
-	where := []string{"p.tenant_id = ?", "p.type IN ('VIDEO','PODCAST')", "p.parent_content_item_id IS NULL"}
+	where := []string{
+		"p.tenant_id = ?",
+		"p.type IN ('VIDEO','PODCAST')",
+		"p.parent_content_item_id IS NULL",
+		"p.status <> 'ARCHIVED'",
+		"COALESCE(p.chaptering_status, '') NOT IN ('cancelled', 'reset_cancelled', 'archived')",
+		`NOT (
+			COALESCE((SELECT sr.state FROM content_stage_requests sr
+				WHERE sr.tenant_id = p.tenant_id AND sr.content_item_id = p.public_id
+					AND sr.processing_generation = p.processing_generation AND sr.stage = 'pods_media_artifacts'
+				ORDER BY sr.updated_at DESC LIMIT 1), '') IN ('cancelled', 'superseded')
+			AND NOT (p.is_feed_unit = TRUE AND p.feed_visibility = 'visible' AND p.status = 'READY')
+		)`,
+	}
 	args := []interface{}{tenant}
 	if id := filters["id"]; id != "" {
 		where = append(where, "p.public_id = ?")
@@ -3105,6 +3174,10 @@ func mediaPipelineQuery(tenant string, filters map[string]string) (string, []int
 			(SELECT sr.state FROM content_stage_requests sr WHERE sr.tenant_id=p.tenant_id AND sr.content_item_id=p.public_id AND sr.processing_generation=p.processing_generation AND sr.stage='pods_atomization' LIMIT 1) AS atomization_stage_state,
 			(SELECT sr.failure_class FROM content_stage_requests sr WHERE sr.tenant_id=p.tenant_id AND sr.content_item_id=p.public_id AND sr.processing_generation=p.processing_generation AND sr.blocking_scope<>'optional' AND sr.state IN ('failed','uncertain','reconciling') ORDER BY sr.updated_at DESC LIMIT 1) AS current_failure,
 			(SELECT COALESCE(NULLIF((SELECT a.failure_summary FROM content_stage_attempts a WHERE a.tenant_id=sr.tenant_id AND a.request_id=sr.public_id ORDER BY a.attempt_number DESC LIMIT 1),''), NULLIF(sr.terminal_proof->>'summary',''), sr.failure_class) FROM content_stage_requests sr WHERE sr.tenant_id=p.tenant_id AND sr.content_item_id=p.public_id AND sr.processing_generation=p.processing_generation AND sr.blocking_scope<>'optional' AND sr.state IN ('failed','uncertain','reconciling') ORDER BY sr.updated_at DESC LIMIT 1) AS current_failure_summary,
+			(SELECT NULLIF(sr.failure_class,'') FROM content_stage_requests sr WHERE sr.tenant_id=p.tenant_id AND sr.content_item_id=p.public_id AND sr.processing_generation=p.processing_generation AND sr.blocking_scope<>'optional' AND sr.state='deferred' ORDER BY sr.updated_at DESC LIMIT 1) AS deferred_failure_class,
+			(SELECT COALESCE(NULLIF((SELECT a.failure_summary FROM content_stage_attempts a WHERE a.tenant_id=sr.tenant_id AND a.request_id=sr.public_id ORDER BY a.attempt_number DESC LIMIT 1),''), NULLIF(sr.failure_class,'')) FROM content_stage_requests sr WHERE sr.tenant_id=p.tenant_id AND sr.content_item_id=p.public_id AND sr.processing_generation=p.processing_generation AND sr.blocking_scope<>'optional' AND sr.state='deferred' ORDER BY sr.updated_at DESC LIMIT 1) AS deferred_failure_summary,
+			(SELECT sr.not_before_at FROM content_stage_requests sr WHERE sr.tenant_id=p.tenant_id AND sr.content_item_id=p.public_id AND sr.processing_generation=p.processing_generation AND sr.blocking_scope<>'optional' AND sr.state='deferred' ORDER BY sr.updated_at DESC LIMIT 1) AS deferred_not_before_at,
+			COALESCE((SELECT COUNT(*) FROM content_stage_attempts a JOIN content_stage_requests sr ON sr.tenant_id=a.tenant_id AND sr.public_id=a.request_id WHERE sr.tenant_id=p.tenant_id AND sr.content_item_id=p.public_id AND sr.processing_generation=p.processing_generation AND sr.blocking_scope<>'optional' AND sr.state IN ('queued','deferred','claimed','running','verifying')),0) AS active_stage_attempt_count,
 			(SELECT COUNT(*) FROM media_atomization_runs r WHERE r.tenant_id=p.tenant_id AND r.parent_content_item_id=p.public_id AND r.status='failed') AS historical_failure_count,
 			CASE WHEN p.transcript_id IS NULL THEN 'missing' ELSE 'ready' END AS transcript_state,
 			COUNT(c.id) AS child_count,
@@ -3199,6 +3272,10 @@ func projectMediaPipelineRows(rows []mediaAtomizationPipelineItem) []mediaAtomiz
 		switch key {
 		case "awaiting_download":
 			rows[i].AllowedActions = append(rows[i].AllowedActions, "download")
+		case "media":
+			if rows[i].MediaStageState != nil && (*rows[i].MediaStageState == models.ContentStageQueued || *rows[i].MediaStageState == models.ContentStageDeferred) {
+				rows[i].AllowedActions = append(rows[i].AllowedActions, "hold_download")
+			}
 		case "transcript":
 			if rows[i].TranscriptStageState != nil && *rows[i].TranscriptStageState == models.ContentStageAwaitingApproval {
 				rows[i].AllowedActions = append(rows[i].AllowedActions, "approve_transcript")
@@ -3206,6 +3283,9 @@ func projectMediaPipelineRows(rows []mediaAtomizationPipelineItem) []mediaAtomiz
 		case "review":
 			rows[i].AllowedActions = append(rows[i].AllowedActions, "review")
 		case "failed":
+			if rows[i].UnresolvedEffects == 0 {
+				rows[i].AllowedActions = append(rows[i].AllowedActions, "archive")
+			}
 			if rows[i].UnresolvedEffects == 0 && rows[i].AtomizationStageState != nil && *rows[i].AtomizationStageState == models.ContentStageFailed && rows[i].CurrentFailure != nil && (*rows[i].CurrentFailure == "verified_absent_budget_exhausted" || *rows[i].CurrentFailure == "finalization_recovery_exhausted" || *rows[i].CurrentFailure == "contextual_plan_invalid") {
 				rows[i].AllowedActions = append(rows[i].AllowedActions, "retry_atomization")
 				rows[i].Retryable = true
@@ -3239,8 +3319,40 @@ func pipelineBlockingReason(item mediaAtomizationPipelineItem) string {
 	if item.CurrentFailure != nil && strings.TrimSpace(*item.CurrentFailure) != "" {
 		return strings.TrimSpace(*item.CurrentFailure)
 	}
+	if (item.DeferredFailureClass != nil && strings.TrimSpace(*item.DeferredFailureClass) != "") || item.DeferredNotBeforeAt != nil {
+		prefix := "Deferred"
+		if item.DeferredNotBeforeAt != nil {
+			if wait := time.Until(*item.DeferredNotBeforeAt).Round(time.Second); wait > 0 {
+				prefix = fmt.Sprintf("Deferred (retry in %s)", wait)
+			} else {
+				prefix = "Deferred (retry due)"
+			}
+		}
+		detail := ""
+		if item.DeferredFailureSummary != nil && strings.TrimSpace(*item.DeferredFailureSummary) != "" {
+			detail = strings.TrimSpace(*item.DeferredFailureSummary)
+		} else if item.DeferredFailureClass != nil {
+			detail = strings.TrimSpace(*item.DeferredFailureClass)
+		}
+		if item.ActiveStageAttemptCount > 0 {
+			prefix = fmt.Sprintf("%s · attempt %d", prefix, item.ActiveStageAttemptCount)
+		}
+		if detail != "" {
+			return prefix + " — " + detail
+		}
+		return prefix
+	}
 	if pipelineStageIsActive(item) {
-		return "stage is active"
+		if item.ActiveAttemptID != nil && strings.TrimSpace(*item.ActiveAttemptID) != "" {
+			if item.ActiveStageAttemptCount > 0 {
+				return fmt.Sprintf("Running (attempt %d)", item.ActiveStageAttemptCount)
+			}
+			return "Running"
+		}
+		if item.ActiveStageAttemptCount > 0 {
+			return fmt.Sprintf("Queued — waiting for phase slot (attempt %d)", item.ActiveStageAttemptCount)
+		}
+		return "Queued — waiting for phase slot"
 	}
 	if item.UnresolvedEffects > 0 {
 		return "effect outcome requires reconciliation"
@@ -3341,6 +3453,8 @@ func pipelineStageForItem(item mediaAtomizationPipelineItem) string {
 		return "media"
 	case models.ContentStageUncertain, models.ContentStageReconciling, models.ContentStageFailed:
 		return "failed"
+	case models.ContentStageCancelled, models.ContentStageSuperseded:
+		return "disabled"
 	}
 	if item.DurationSec != nil && *item.DurationSec >= 270 && *item.DurationSec <= 2400 && item.Status == string(models.ContentStatusReady) && item.IsFeedUnit && item.FeedVisibility == "visible" {
 		return "published"

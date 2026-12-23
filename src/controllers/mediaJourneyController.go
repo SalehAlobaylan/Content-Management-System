@@ -35,6 +35,7 @@ const mediaJourneyLaneSQL = `CASE
  WHEN media_stage_state IN ('awaiting_approval','blocked') THEN 'awaiting_download'
  WHEN media_stage_state IN ('queued','deferred','claimed','running','verifying') THEN 'media'
  WHEN media_stage_state IN ('failed','uncertain','reconciling') THEN 'failed'
+ WHEN media_stage_state IN ('cancelled','superseded') THEN 'disabled'
  WHEN duration_sec BETWEEN 270 AND 2400 AND status='READY' AND is_feed_unit AND feed_visibility='visible' THEN 'published'
  WHEN transcript_id IS NULL AND NULLIF(current_failure,'') IS NOT NULL THEN 'failed'
  WHEN transcript_id IS NULL AND transcript_stage_state IN ('awaiting_approval','blocked','queued','deferred','claimed','running','verifying') THEN 'transcript'
@@ -510,7 +511,7 @@ type mediaJourneyAction struct {
 
 func journeyActions(item mediaAtomizationPipelineItem, principal utils.AdminPrincipal) []mediaJourneyAction {
 	actions := []mediaJourneyAction{}
-	for _, entry := range []struct{ code, step, permission string }{{"download", "download", "content:write"}, {"approve_transcript", "transcript", "content:write"}, {"retry_atomization", "planning", "content:write"}, {"review", "review", "content:read"}, {"inspect", "readiness", "content:read"}} {
+	for _, entry := range []struct{ code, step, permission string }{{"download", "download", "content:write"}, {"hold_download", "download", "content:write"}, {"approve_transcript", "transcript", "content:write"}, {"retry_atomization", "planning", "content:write"}, {"review", "review", "content:read"}, {"archive", "readiness", "content:write"}, {"inspect", "readiness", "content:read"}} {
 		a := mediaJourneyAction{Code: entry.code, Step: entry.step, Reason: "prerequisites_required"}
 		for _, allowed := range item.AllowedActions {
 			if allowed == entry.code {

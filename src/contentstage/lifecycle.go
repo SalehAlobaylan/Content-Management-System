@@ -5,6 +5,7 @@ import (
 	"content-management-system/src/podsflow"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -63,6 +64,30 @@ func ClaimMediaNext(db *gorm.DB, tenantID, claimOwner string) (ClaimEnvelope, bo
 	return claimNextForOwner(db, tenantID, models.ContentStageLanePods, models.ContentStageOwnerMedia, claimOwner, true, []string{models.ContentStagePodsTranscript, models.ContentStagePodsImageEmbedding})
 }
 
+var lightweightPodsChildStages = []string{
+	models.ContentStagePodsTextEmbedding,
+	models.ContentStagePodsCaptionReembedding,
+	models.ContentStagePodsImageEmbedding,
+	models.ContentStagePodsLLMMetadata,
+}
+
+func isLightweightPodsChildStage(stage string) bool {
+	for _, candidate := range lightweightPodsChildStages {
+		if stage == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+// requiresPodsEpisodeSlot keeps the installation-wide episode singleton for
+// heavy local-compute stages (download/transcode/transcript/FFmpeg cutting)
+// while letting verified chapter children drain through Enrichment/CLIP
+// embeddings without waiting on another episode's FFmpeg slot.
+func requiresPodsEpisodeSlot(stage string, item models.ContentItem) bool {
+	return !(item.ParentContentItemID != nil && isLightweightPodsChildStage(stage))
+}
+
 type claimCandidateFilter struct {
 	tenantID            string
 	lane                string
@@ -80,10 +105,7 @@ type claimCandidateFilter struct {
 // chained GORM scope between those statements leaks the aggregate clauses into
 // the row lock and PostgreSQL rejects the resulting query.
 func eligibleClaimCandidateScope(tx *gorm.DB, filter claimCandidateFilter) *gorm.DB {
-	if supported, _ := tx.Get("chapter_plan_v1"); supported != true {
-		tx = tx.Where("COALESCE(content_stage_requests.workload_estimate->>'chapter_plan_id','')='' ")
-	}
-	scope := tx.Model(&models.ContentStageRequest{}).
+	scope := tx.Session(&gorm.Session{NewDB: true}).Model(&models.ContentStageRequest{}).
 		Where(
 			"lane=? AND owner=? AND state IN ? AND (not_before_at IS NULL OR not_before_at<=?) AND cancellation_requested_at IS NULL",
 			filter.lane,
@@ -91,12 +113,19 @@ func eligibleClaimCandidateScope(tx *gorm.DB, filter claimCandidateFilter) *gorm
 			[]string{models.ContentStageQueued, models.ContentStageDeferred},
 			filter.now,
 		)
+	if supported, _ := tx.Get("chapter_plan_v1"); supported != true {
+		scope = scope.Where("COALESCE(content_stage_requests.workload_estimate->>'chapter_plan_id','')='' ")
+	}
 	if filter.lane == models.ContentStageLanePods {
 		if filter.admissionRestricted {
-			admission := tx.Where("1=0")
+			admission := tx.Session(&gorm.Session{NewDB: true}).Where("1=0")
 			for _, root := range filter.admissionRoots {
 				admission = admission.Or(`EXISTS (SELECT 1 FROM content_items admitted_leaf WHERE admitted_leaf.tenant_id=content_stage_requests.tenant_id AND admitted_leaf.public_id=content_stage_requests.content_item_id AND admitted_leaf.tenant_id=? AND COALESCE(admitted_leaf.parent_content_item_id,admitted_leaf.public_id)=?)`, root.TenantID, root.PublicID)
 			}
+			admission = admission.Or(
+				`content_stage_requests.stage IN ? AND EXISTS (SELECT 1 FROM content_items child_leaf WHERE child_leaf.tenant_id=content_stage_requests.tenant_id AND child_leaf.public_id=content_stage_requests.content_item_id AND child_leaf.parent_content_item_id IS NOT NULL)`,
+				lightweightPodsChildStages,
+			)
 			scope = scope.Where(admission)
 		}
 		scope = scope.Where(`EXISTS (SELECT 1 FROM content_items leaf
@@ -289,280 +318,282 @@ func claimNextForOwner(db *gorm.DB, tenantID, lane, expectedOwner, claimOwner st
 	if strings.TrimSpace(claimOwner) == "" {
 		return ClaimEnvelope{}, false, fmt.Errorf("claim owner is required")
 	}
-	now := time.Now().UTC()
+	const maxClaimTxAttempts = 3
 	var envelope ClaimEnvelope
-	err := db.Transaction(func(tx *gorm.DB) error {
-		// Required work is selected separately so optional backlog cannot consume
-		// the admission/dispatch capacity needed by the feed. When CMS selects a
-		// tenant, take the oldest eligible row from each tenant first, then let the
-		// same loop apply scheduling/dependency/fence checks. This prevents a
-		// flood in one tenant from starving every other tenant while preserving
-		// oldest-first ordering within each tenant.
-		loadCandidates := func(optional bool) ([]models.ContentStageRequest, error) {
-			filter := claimCandidateFilter{
-				tenantID: tenantID, lane: lane, expectedOwner: expectedOwner,
-				allowedStages: allowedStages, optional: optional, now: now,
-			}
-			if lane == models.ContentStageLanePods {
-				filter.admissionRestricted = true
-				winner, err := podsflow.NextCandidate(tx)
-				if err != nil {
-					return nil, err
+	var err error
+	for txAttempt := 1; txAttempt <= maxClaimTxAttempts; txAttempt++ {
+		now := time.Now().UTC()
+		envelope = ClaimEnvelope{}
+		err = db.Transaction(func(tx *gorm.DB) error {
+			// Required work is selected separately so optional backlog cannot consume
+			// the admission/dispatch capacity needed by the feed. When CMS selects a
+			// tenant, take the oldest eligible row from each tenant first, then let the
+			// same loop apply scheduling/dependency/fence checks. This prevents a
+			// flood in one tenant from starving every other tenant while preserving
+			// oldest-first ordering within each tenant.
+			loadCandidates := func(optional bool) ([]models.ContentStageRequest, error) {
+				filter := claimCandidateFilter{
+					tenantID: tenantID, lane: lane, expectedOwner: expectedOwner,
+					allowedStages: allowedStages, optional: optional, now: now,
 				}
-				if winner != nil {
-					filter.admissionRoots = append(filter.admissionRoots, *winner)
-				}
-				var slot podsflow.Slot
-				if err := tx.Where("singleton=true").First(&slot).Error; err != nil {
-					return nil, err
-				}
-				if slot.TenantID != nil && slot.RootContentItemID != nil {
-					var active models.ContentItem
-					if err := tx.Where("tenant_id=? AND public_id=?", *slot.TenantID, *slot.RootContentItemID).First(&active).Error; err != nil {
+				if strings.TrimSpace(tenantID) != "" {
+					var rows []models.ContentStageRequest
+					if err := claimCandidateScope(tx, filter, 64).Find(&rows).Error; err != nil {
 						return nil, err
 					}
-					state, _, err := podsflow.Observe(tx, active)
-					if err != nil {
+					return rows, nil
+				}
+				// Fairness is based on the tenant's latest admitted attempt, not only
+				// its oldest queued row. Otherwise one tenant with a deep historical
+				// backlog remains globally oldest and wins every claim indefinitely.
+				// Tenants with no prior attempt are served first, then the least
+				// recently served tenant, while each tenant remains FIFO internally.
+				var tenantIDs []string
+				if err := rankedClaimTenantScope(tx, filter).Pluck("content_stage_requests.tenant_id", &tenantIDs).Error; err != nil {
+					return nil, err
+				}
+				perTenantLimit := 1
+				if lane == models.ContentStageLanePods {
+					// Load enough rows per tenant so a busy heavy phase (e.g. media)
+					// never hides a ready candidate in another free phase (e.g. cutting
+					// or embedding) during the same claim poll.
+					perTenantLimit = 16
+				}
+				rows := make([]models.ContentStageRequest, 0, len(tenantIDs)*perTenantLimit)
+				for _, selectedTenant := range tenantIDs {
+					var tenantRows []models.ContentStageRequest
+					rowFilter := filter
+					rowFilter.tenantID = selectedTenant
+					if err := claimCandidateScope(tx, rowFilter, perTenantLimit).Find(&tenantRows).Error; err != nil {
 						return nil, err
 					}
-					if state == "active" || state == "reconciling" {
-						filter.admissionRoots = []models.ContentItem{active}
-					}
-				}
-			}
-			if strings.TrimSpace(tenantID) != "" {
-				var rows []models.ContentStageRequest
-				if err := claimCandidateScope(tx, filter, 64).Find(&rows).Error; err != nil {
-					return nil, err
+					rows = append(rows, tenantRows...)
 				}
 				return rows, nil
 			}
-			// Fairness is based on the tenant's latest admitted attempt, not only
-			// its oldest queued row. Otherwise one tenant with a deep historical
-			// backlog remains globally oldest and wins every claim indefinitely.
-			// Tenants with no prior attempt are served first, then the least
-			// recently served tenant, while each tenant remains FIFO internally.
-			var tenantIDs []string
-			if err := rankedClaimTenantScope(tx, filter).Pluck("content_stage_requests.tenant_id", &tenantIDs).Error; err != nil {
-				return nil, err
-			}
-			rows := make([]models.ContentStageRequest, 0, len(tenantIDs))
-			for _, selectedTenant := range tenantIDs {
-				var tenantRows []models.ContentStageRequest
-				rowFilter := filter
-				rowFilter.tenantID = selectedTenant
-				if err := claimCandidateScope(tx, rowFilter, 1).Find(&tenantRows).Error; err != nil {
-					return nil, err
-				}
-				rows = append(rows, tenantRows...)
-			}
-			return rows, nil
-		}
-		requests, err := loadCandidates(false)
-		if err != nil {
-			return err
-		}
-		if len(requests) == 0 && allowOptional {
-			requests, err = loadCandidates(true)
+			requests, err := loadCandidates(false)
 			if err != nil {
 				return err
 			}
-		}
-		var optionalOutstanding int64
-		optionalQuery := tx.Model(&models.ContentStageRequest{}).Where("lane=? AND blocking_scope=? AND state IN ?", lane, models.ContentStageBlockingOptional, []string{models.ContentStageClaimed, models.ContentStageRunning, models.ContentStageVerifying, models.ContentStageUncertain, models.ContentStageReconciling})
-		if strings.TrimSpace(tenantID) != "" {
-			optionalQuery = optionalQuery.Where("tenant_id=?", tenantID)
-		}
-		if err := optionalQuery.Count(&optionalOutstanding).Error; err != nil {
-			return err
-		}
-		for _, request := range requests {
-			scheduling, err := schedulingAllowed(tx, request.TenantID, lane)
-			if err != nil {
-				return err
-			}
-			if !scheduling {
-				continue
-			}
-			if request.BlockingScope == models.ContentStageBlockingOptional && optionalOutstanding >= 4 {
-				continue
-			}
-			allowed, err := executionAllowed(tx, request.TenantID, request.Lane, request.Stage)
-			if err != nil {
-				return err
-			}
-			if !allowed {
-				continue
-			}
-			ready, err := dependenciesVerified(tx, request)
-			if err != nil {
-				return err
-			}
-			if !ready {
-				continue
-			}
-			var observedItem models.ContentItem
-			if err := tx.Where("tenant_id=? AND public_id=? AND processing_generation=? AND status<>?", request.TenantID, request.ContentItemID, request.ProcessingGeneration, models.ContentStatusArchived).First(&observedItem).Error; err != nil {
-				continue
-			}
-			lifecycleSourceID := ""
-			if observedItem.ContentSourceID != nil {
-				lifecycleSourceID = observedItem.ContentSourceID.String()
-			}
-			scope := lifecycle.Scope{
-				TenantID: observedItem.TenantID,
-				Lane:     request.Lane,
-				SourceID: lifecycleSourceID,
-				ItemID:   observedItem.PublicID.String(),
-			}
-			if err := lifecycle.Check(tx, scope, lifecycle.PhaseSourceDispatch); err != nil {
-				if lifecycle.IsConflict(err) || lifecycle.IsIntakePaused(err) {
-					continue
-				}
-				return err
-			}
-			if err := lifecycle.Check(tx, scope, lifecycle.PhaseContentWrite); err != nil {
-				if lifecycle.IsConflict(err) {
-					continue
-				}
-				return err
-			}
-			// Candidate discovery is deliberately unlocked so the owner first takes
-			// the shared lifecycle boundary. Lock the content row and then the stage
-			// request in one stable order, revalidating both observations before the
-			// queue claim. This avoids holding a stage-request row lock while waiting
-			// for a campaign's exclusive resource lock.
-			var item models.ContentItem
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("tenant_id=? AND public_id=? AND processing_generation=? AND status<>?", request.TenantID, request.ContentItemID, request.ProcessingGeneration, models.ContentStatusArchived).First(&item).Error; err != nil {
-				continue
-			}
-			if !item.UpdatedAt.Equal(observedItem.UpdatedAt) || item.Type != observedItem.Type ||
-				(item.ContentSourceID == nil) != (observedItem.ContentSourceID == nil) ||
-				(item.ContentSourceID != nil && *item.ContentSourceID != *observedItem.ContentSourceID) {
-				continue
-			}
-			var lockedRequest models.ContentStageRequest
-			lockErr := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Where(
-				"tenant_id=? AND public_id=? AND lane=? AND stage=? AND processing_generation=? AND input_fingerprint=? AND state IN ? AND (not_before_at IS NULL OR not_before_at<=?) AND cancellation_requested_at IS NULL",
-				request.TenantID, request.PublicID, request.Lane, request.Stage, request.ProcessingGeneration,
-				request.InputFingerprint, []string{models.ContentStageQueued, models.ContentStageDeferred}, now,
-			).First(&lockedRequest).Error
-			if lockErr == gorm.ErrRecordNotFound {
-				continue
-			}
-			if lockErr != nil {
-				return lockErr
-			}
-			request = lockedRequest
-			if stageFingerprint(item, descriptors[request.Stage]) != request.InputFingerprint {
-				if err := supersede(tx, request, "input_fingerprint_changed"); err != nil {
-					return err
-				}
-				continue
-			}
-			ready, err = dependenciesVerified(tx, request)
-			if err != nil {
-				return err
-			}
-			if !ready {
-				continue
-			}
-			if request.Lane == models.ContentStageLanePods {
-				admitted, err := podsflow.Acquire(tx, item)
+			if len(requests) == 0 && allowOptional {
+				requests, err = loadCandidates(true)
 				if err != nil {
 					return err
 				}
-				if !admitted {
-					continue
-				}
 			}
-			decision := workload.RequestPermit(tx, stageWorkloadRequest(request))
-			if !decision.Allowed() {
-				next := now.Add(time.Minute)
-				if err := tx.Model(&request).Updates(map[string]any{"state": models.ContentStageDeferred, "failure_class": "capacity_deferred", "not_before_at": next, "updated_at": now}).Error; err != nil {
-					return err
-				}
-				if err := appendEvent(tx, request, nil, "capacity_deferred", map[string]any{"boundary": "workload_governor", "not_before_at": next, "reasons": decision.Reasons}); err != nil {
-					return err
-				}
-				continue
+			var optionalOutstanding int64
+			optionalQuery := tx.Model(&models.ContentStageRequest{}).Where("lane=? AND blocking_scope=? AND state IN ?", lane, models.ContentStageBlockingOptional, []string{models.ContentStageClaimed, models.ContentStageRunning, models.ContentStageVerifying, models.ContentStageUncertain, models.ContentStageReconciling})
+			if strings.TrimSpace(tenantID) != "" {
+				optionalQuery = optionalQuery.Where("tenant_id=?", tenantID)
 			}
-			attempt, reclaimed, err := reclaimUnstartedAttempt(tx, request, claimOwner, now)
-			if err != nil {
+			if err := optionalQuery.Count(&optionalOutstanding).Error; err != nil {
 				return err
 			}
-			if !reclaimed {
-				var total int64
-				if err := tx.Model(&models.ContentStageAttempt{}).Where("tenant_id=? AND request_id=?", request.TenantID, request.PublicID).Count(&total).Error; err != nil {
-					return err
-				}
-				count, err := effectAttemptsInCurrentBudget(tx, request)
+			for _, request := range requests {
+				scheduling, err := schedulingAllowed(tx, request.TenantID, lane)
 				if err != nil {
 					return err
 				}
-				if total == 0 || count == 0 {
-					// Start only after slot admission, including a fresh explicitly
-					// approved budget. Retries with effects retain their deadline.
-					budget := textElapsedBudget
-					if request.Stage == models.ContentStagePodsMediaArtifacts {
-						budget = mediaElapsedBudget
-					}
-					if isTrustedLongForm(item) {
-						budget = 24 * time.Hour
-					}
-					deadline := now.Add(budget)
-					request.DeadlineAt = &deadline
-					if err := tx.Model(&request).UpdateColumn("deadline_at", deadline).Error; err != nil {
-						return err
-					}
+				if !scheduling {
+					continue
 				}
-				if count >= maxEffectAttempts || (request.DeadlineAt != nil && !request.DeadlineAt.After(now)) {
-					_ = workload.SettleRequest(tx, stageWorkloadRequest(request), 0, "native_stage_budget_exhausted_before_claim")
-					if err := failRequest(tx, request, "execution_budget_exhausted", "verified effect remains absent"); err != nil {
+				if request.BlockingScope == models.ContentStageBlockingOptional && optionalOutstanding >= 4 {
+					continue
+				}
+				allowed, err := executionAllowed(tx, request.TenantID, request.Lane, request.Stage)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					continue
+				}
+				ready, err := dependenciesVerified(tx, request)
+				if err != nil {
+					return err
+				}
+				if !ready {
+					continue
+				}
+				var observedItem models.ContentItem
+				if err := tx.Where("tenant_id=? AND public_id=? AND processing_generation=? AND status<>?", request.TenantID, request.ContentItemID, request.ProcessingGeneration, models.ContentStatusArchived).First(&observedItem).Error; err != nil {
+					continue
+				}
+				lifecycleSourceID := ""
+				if observedItem.ContentSourceID != nil {
+					lifecycleSourceID = observedItem.ContentSourceID.String()
+				}
+				scope := lifecycle.Scope{
+					TenantID: observedItem.TenantID,
+					Lane:     request.Lane,
+					SourceID: lifecycleSourceID,
+					ItemID:   observedItem.PublicID.String(),
+				}
+				if err := lifecycle.Check(tx, scope, lifecycle.PhaseSourceDispatch); err != nil {
+					if lifecycle.IsConflict(err) || lifecycle.IsIntakePaused(err) {
+						continue
+					}
+					return err
+				}
+				if err := lifecycle.Check(tx, scope, lifecycle.PhaseContentWrite); err != nil {
+					if lifecycle.IsConflict(err) {
+						continue
+					}
+					return err
+				}
+				// Candidate discovery is deliberately unlocked so the owner first takes
+				// the shared lifecycle boundary. Lock the content row and then the stage
+				// request in one stable order, revalidating both observations before the
+				// queue claim. This avoids holding a stage-request row lock while waiting
+				// for a campaign's exclusive resource lock.
+				var item models.ContentItem
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("tenant_id=? AND public_id=? AND processing_generation=? AND status<>?", request.TenantID, request.ContentItemID, request.ProcessingGeneration, models.ContentStatusArchived).First(&item).Error; err != nil {
+					continue
+				}
+				if !item.UpdatedAt.Equal(observedItem.UpdatedAt) || item.Type != observedItem.Type ||
+					(item.ContentSourceID == nil) != (observedItem.ContentSourceID == nil) ||
+					(item.ContentSourceID != nil && *item.ContentSourceID != *observedItem.ContentSourceID) {
+					continue
+				}
+				var lockedRequest models.ContentStageRequest
+				lockErr := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Where(
+					"tenant_id=? AND public_id=? AND lane=? AND stage=? AND processing_generation=? AND input_fingerprint=? AND state IN ? AND (not_before_at IS NULL OR not_before_at<=?) AND cancellation_requested_at IS NULL",
+					request.TenantID, request.PublicID, request.Lane, request.Stage, request.ProcessingGeneration,
+					request.InputFingerprint, []string{models.ContentStageQueued, models.ContentStageDeferred}, now,
+				).First(&lockedRequest).Error
+				if lockErr == gorm.ErrRecordNotFound {
+					continue
+				}
+				if lockErr != nil {
+					return lockErr
+				}
+				request = lockedRequest
+				if stageFingerprint(item, descriptors[request.Stage]) != request.InputFingerprint {
+					if err := supersede(tx, request, "input_fingerprint_changed"); err != nil {
 						return err
 					}
 					continue
 				}
-				claimToken, fence := uuid.New(), uuid.New()
-				expires := now.Add(leaseDurationForStage(request.Stage))
-				attempt = models.ContentStageAttempt{
-					PublicID: uuid.New(), TenantID: request.TenantID, RequestID: request.PublicID,
-					AttemptNumber: int(total) + 1, Lane: request.Lane, Stage: request.Stage,
-					Owner: request.Owner, InputFingerprint: request.InputFingerprint,
-					State: models.ContentStageClaimed, ClaimToken: claimToken, FenceToken: fence,
-					LeaseEpoch: 1, DeterministicJobID: fmt.Sprintf("stage:%s:%d", request.PublicID, int(total)+1),
-					LeaseExpiresAt: expires, HeartbeatAt: now,
-				}
-				if err := tx.Create(&attempt).Error; err != nil {
+				ready, err = dependenciesVerified(tx, request)
+				if err != nil {
 					return err
 				}
-				if err := tx.Model(&request).Updates(map[string]any{
-					"state": models.ContentStageClaimed, "claim_owner": claimOwner,
-					"claim_token": claimToken, "claim_epoch": gorm.Expr("claim_epoch + 1"),
-					"claim_expires_at": expires, "updated_at": now,
-				}).Error; err != nil {
+				if !ready {
+					continue
+				}
+				if request.Lane == models.ContentStageLanePods {
+					admitted, err := podsflow.AcquirePhase(tx, item, podsflow.PhaseForStage(request.Stage))
+					if err != nil {
+						return err
+					}
+					if !admitted {
+						continue
+					}
+				}
+				decision := workload.RequestPermit(tx, stageWorkloadRequest(request))
+				for bump := 0; bump < 3 && !decision.Allowed() && slices.Contains(decision.Reasons, "request_already_settled"); bump++ {
+					if err := tx.Model(&request).UpdateColumn("claim_epoch", gorm.Expr("claim_epoch + 1")).Error; err != nil {
+						return err
+					}
+					request.ClaimEpoch++
+					decision = workload.RequestPermit(tx, stageWorkloadRequest(request))
+				}
+				if !decision.Allowed() {
+					next := now.Add(time.Minute)
+					if err := tx.Model(&request).Updates(map[string]any{"state": models.ContentStageDeferred, "failure_class": "capacity_deferred", "not_before_at": next, "updated_at": now}).Error; err != nil {
+						return err
+					}
+					if err := appendEvent(tx, request, nil, "capacity_deferred", map[string]any{"boundary": "workload_governor", "not_before_at": next, "reasons": decision.Reasons}); err != nil {
+						return err
+					}
+					continue
+				}
+				attempt, reclaimed, err := reclaimUnstartedAttempt(tx, request, claimOwner, now)
+				if err != nil {
 					return err
 				}
-				request.State, request.ClaimOwner, request.ClaimToken, request.ClaimExpiresAt = models.ContentStageClaimed, claimOwner, &claimToken, &expires
-				request.ClaimEpoch++
-				if err := appendEvent(tx, request, &attempt, "claimed", map[string]any{"claim_owner": claimOwner, "fence_token": fence}); err != nil {
+				if !reclaimed {
+					var total int64
+					if err := tx.Model(&models.ContentStageAttempt{}).Where("tenant_id=? AND request_id=?", request.TenantID, request.PublicID).Count(&total).Error; err != nil {
+						return err
+					}
+					count, err := effectAttemptsInCurrentBudget(tx, request)
+					if err != nil {
+						return err
+					}
+					if total == 0 || count == 0 {
+						// Start only after slot admission, including a fresh explicitly
+						// approved budget. Retries with effects retain their deadline.
+						budget := textElapsedBudget
+						if request.Stage == models.ContentStagePodsMediaArtifacts {
+							budget = mediaElapsedBudget
+						}
+						if isTrustedLongForm(item) {
+							budget = 24 * time.Hour
+						}
+						deadline := now.Add(budget)
+						request.DeadlineAt = &deadline
+						if err := tx.Model(&request).UpdateColumn("deadline_at", deadline).Error; err != nil {
+							return err
+						}
+					}
+					if count >= maxEffectAttempts || (request.DeadlineAt != nil && !request.DeadlineAt.After(now)) {
+						_ = workload.SettleRequest(tx, stageWorkloadRequest(request), 0, "native_stage_budget_exhausted_before_claim")
+						_ = tx.Model(&request).UpdateColumn("claim_epoch", gorm.Expr("claim_epoch + 1")).Error
+						request.ClaimEpoch++
+						if err := failRequest(tx, request, "execution_budget_exhausted", "verified effect remains absent"); err != nil {
+							return err
+						}
+						continue
+					}
+					claimToken, fence := uuid.New(), uuid.New()
+					expires := now.Add(leaseDurationForStage(request.Stage))
+					attempt = models.ContentStageAttempt{
+						PublicID: uuid.New(), TenantID: request.TenantID, RequestID: request.PublicID,
+						AttemptNumber: int(total) + 1, Lane: request.Lane, Stage: request.Stage,
+						Owner: request.Owner, InputFingerprint: request.InputFingerprint,
+						State: models.ContentStageClaimed, ClaimToken: claimToken, FenceToken: fence,
+						LeaseEpoch: 1, DeterministicJobID: fmt.Sprintf("stage:%s:%d", request.PublicID, int(total)+1),
+						LeaseExpiresAt: expires, HeartbeatAt: now,
+					}
+					if err := tx.Create(&attempt).Error; err != nil {
+						return err
+					}
+					if err := tx.Model(&request).Updates(map[string]any{
+						"state": models.ContentStageClaimed, "claim_owner": claimOwner,
+						"claim_token": claimToken, "claim_epoch": gorm.Expr("claim_epoch + 1"),
+						"claim_expires_at": expires, "updated_at": now,
+					}).Error; err != nil {
+						return err
+					}
+					request.State, request.ClaimOwner, request.ClaimToken, request.ClaimExpiresAt = models.ContentStageClaimed, claimOwner, &claimToken, &expires
+					request.ClaimEpoch++
+					if err := appendEvent(tx, request, &attempt, "claimed", map[string]any{"claim_owner": claimOwner, "fence_token": fence}); err != nil {
+						return err
+					}
+				}
+				if err := reduceReadiness(tx, request.TenantID, request.ContentItemID, request.ProcessingGeneration); err != nil {
 					return err
 				}
-			}
-			if err := reduceReadiness(tx, request.TenantID, request.ContentItemID, request.ProcessingGeneration); err != nil {
-				return err
-			}
-			envelope, err = makeEnvelope(tx, request, attempt, item)
-			if err != nil {
-				return err
-			}
-			if request.BlockingScope == models.ContentStageBlockingOptional {
-				optionalOutstanding++
+				envelope, err = makeEnvelope(tx, request, attempt, item)
+				if err != nil {
+					return err
+				}
+				if request.BlockingScope == models.ContentStageBlockingOptional {
+					optionalOutstanding++
+				}
+				return nil
 			}
 			return nil
+		})
+		if err == nil {
+			break
 		}
-		return nil
-	})
+		if txAttempt < maxClaimTxAttempts && (strings.Contains(err.Error(), "SQLSTATE 40P01") || strings.Contains(err.Error(), "SQLSTATE 40001")) {
+			time.Sleep(time.Duration(txAttempt) * 50 * time.Millisecond)
+			continue
+		}
+		break
+	}
 	if err != nil || envelope.RequestID == uuid.Nil {
 		return envelope, false, err
 	}
@@ -1940,16 +1971,27 @@ func reduceReadiness(tx *gorm.DB, tenantID string, contentID uuid.UUID, generati
 			return err
 		}
 	}
+	now := time.Now().UTC()
 	item.Status = next
+	item.UpdatedAt = now
+	updates := map[string]any{
+		"status":     item.Status,
+		"updated_at": now,
+	}
 	if publishChild {
 		item.FeedVisibility = "visible"
 		published := "published"
 		item.ChapteringStatus = &published
+		updates["feed_visibility"] = item.FeedVisibility
+		updates["chaptering_status"] = item.ChapteringStatus
 		if err := tx.Model(&models.Chapter{}).Where("tenant_id=? AND child_content_item_id=?", tenantID, contentID).Update("status", published).Error; err != nil {
 			return err
 		}
 	}
-	if err := tx.Save(&item).Error; err != nil {
+	// Update only the mutated readiness columns rather than tx.Save(&item) so
+	// PostgreSQL does not rewrite parent_content_item_id and acquire FOR KEY
+	// SHARE on the parent row during child stage transitions.
+	if err := tx.Model(&models.ContentItem{}).Where("tenant_id=? AND public_id=?", item.TenantID, item.PublicID).Updates(updates).Error; err != nil {
 		return err
 	}
 	if err := feedstate.AttachReadyNewsStory(tx, item); err != nil {

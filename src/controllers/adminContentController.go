@@ -163,6 +163,8 @@ type adminContentItemResponse struct {
 	TranscriptQuality      *transcriptQualityResponse `json:"transcript_quality,omitempty"`
 	MediaAcquisitionState  string                     `json:"media_acquisition_state,omitempty"`
 	MediaAcquisitionPhase  string                     `json:"media_acquisition_phase,omitempty"`
+	ParentContentItemID    *string                    `json:"parent_content_item_id,omitempty"`
+	ChildCount             int                        `json:"child_count,omitempty"`
 }
 
 type updateContentStatusRequest struct {
@@ -264,6 +266,7 @@ func ListContentItems(c *gin.Context) {
 	// Batched (3 queries total) — the per-row variant is 3 queries per item.
 	populateAdminContentTranscriptionBatch(db, items, data)
 	populateAdminContentAcquisition(db, items, data)
+	populateAdminContentChildCounts(db, principal.TenantID, items, data)
 
 	c.JSON(http.StatusOK, adminContentListResponse{
 		Data:       data,
@@ -615,6 +618,7 @@ func GetAdminContentItem(c *gin.Context) {
 	populateAdminContentTranscription(db, item.PublicID, &resp)
 	rows := []adminContentItemResponse{resp}
 	populateAdminContentAcquisition(db, []models.ContentItem{item}, rows)
+	populateAdminContentChildCounts(db, principal.TenantID, []models.ContentItem{item}, rows)
 	resp = rows[0]
 	c.JSON(http.StatusOK, resp)
 }
@@ -709,6 +713,15 @@ func applyAdminContentSpecialFilters(c *gin.Context, query *gorm.DB) (*gorm.DB, 
 		query = query.Where("COALESCE(file_size_bytes, 0) <= 0")
 	default:
 		return query, fmt.Errorf("invalid size_tracked parameter")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Query("item_scope"))) {
+	case "", "all":
+	case "parents":
+		query = query.Where("content_items.parent_content_item_id IS NULL")
+	case "chapters":
+		query = query.Where("content_items.parent_content_item_id IS NOT NULL")
+	default:
+		return query, fmt.Errorf("invalid item_scope parameter")
 	}
 	return query, nil
 }
@@ -1105,6 +1118,41 @@ func populateAdminContentTranscription(db *gorm.DB, contentID uuid.UUID, resp *a
 	}
 }
 
+func populateAdminContentChildCounts(db *gorm.DB, tenantID string, items []models.ContentItem, rows []adminContentItemResponse) {
+	if db == nil || len(items) == 0 || len(items) != len(rows) {
+		return
+	}
+	ids := make([]uuid.UUID, 0, len(items))
+	index := make(map[uuid.UUID]int, len(items))
+	for i, item := range items {
+		if item.ParentContentItemID != nil {
+			continue
+		}
+		ids = append(ids, item.PublicID)
+		index[item.PublicID] = i
+	}
+	if len(ids) == 0 {
+		return
+	}
+	type childCountRow struct {
+		ParentID uuid.UUID `gorm:"column:parent_content_item_id"`
+		Count    int       `gorm:"column:count"`
+	}
+	var counts []childCountRow
+	if err := db.Model(&models.ContentItem{}).
+		Select("parent_content_item_id, COUNT(*) AS count").
+		Where("tenant_id = ? AND parent_content_item_id IN ?", tenantID, ids).
+		Group("parent_content_item_id").
+		Scan(&counts).Error; err != nil {
+		return
+	}
+	for _, row := range counts {
+		if i, ok := index[row.ParentID]; ok {
+			rows[i].ChildCount = row.Count
+		}
+	}
+}
+
 func mapAdminContentItemResponse(item models.ContentItem) adminContentItemResponse {
 	var title string
 	if item.Title != nil {
@@ -1115,6 +1163,12 @@ func mapAdminContentItemResponse(item models.ContentItem) adminContentItemRespon
 	if item.PublishedAt != nil {
 		formatted := item.PublishedAt.UTC().Format(time.RFC3339)
 		publishedAt = &formatted
+	}
+
+	var parentID *string
+	if item.ParentContentItemID != nil {
+		formatted := item.ParentContentItemID.String()
+		parentID = &formatted
 	}
 
 	metadata := map[string]interface{}{}
@@ -1163,6 +1217,7 @@ func mapAdminContentItemResponse(item models.ContentItem) adminContentItemRespon
 		CaptionState:               item.CaptionState,
 		TranscriptSource:           item.TranscriptSource,
 		HasTranscript:              item.TranscriptID != nil,
+		ParentContentItemID:        parentID,
 	}
 }
 

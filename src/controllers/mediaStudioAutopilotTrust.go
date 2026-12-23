@@ -83,7 +83,7 @@ func computeStudioReasonCodeTrust(db *gorm.DB, tenantID, code string, policy mod
 // row; DB errors fail closed (locked) so an unreadable lock table never
 // widens Safe Auto authority.
 func isStudioReasonCodeLockedOff(db *gorm.DB, tenantID, code string) bool {
-	if db == nil {
+	if db == nil || !db.Migrator().HasTable(&models.MediaStudioTrustLock{}) {
 		return false
 	}
 	var count int64

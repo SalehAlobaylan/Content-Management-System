@@ -131,7 +131,7 @@ func ClaimNext(db *gorm.DB, owner string) (Claim, bool, error) {
 					}
 					return lifecycleErr
 				}
-				admitted, slotErr := podsflow.Acquire(tx, parent)
+				admitted, slotErr := podsflow.AcquirePhase(tx, parent, podsflow.PhaseAtomization)
 				if slotErr != nil {
 					return slotErr
 				}

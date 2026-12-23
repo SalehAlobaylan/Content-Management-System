@@ -90,7 +90,46 @@ func ActivateReady(tx *gorm.DB, root models.ContentItem) error {
 	if err != nil || !allowed {
 		return err
 	}
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("tenant_id=? AND public_id=?", root.TenantID, root.PublicID).First(&root).Error; err != nil {
+	// Fast unlocked pre-check: while child embeddings are still running, taking
+	// FOR UPDATE locks on the parent and every child on every reconciler tick
+	// creates an AB-BA deadlock with concurrent child stage claims. Bail out
+	// with zero row locks unless every unit and child already satisfies
+	// activation criteria.
+	var preCandidate models.AtomizationGeneration
+	if err := tx.Where("tenant_id=? AND parent_content_item_id=? AND processing_generation=? AND state='verifying' AND completed_units=expected_units AND expected_units>0", root.TenantID, root.PublicID, root.ProcessingGeneration).Order("generation_number DESC").First(&preCandidate).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil
+		}
+		return err
+	}
+	var preProof map[string]any
+	if json.Unmarshal(preCandidate.TerminalProof, &preProof) != nil || preProof["artifacts_verified"] != true {
+		return nil
+	}
+	var preChildren []models.ContentItem
+	if err := tx.Table("content_items c").Select("c.*").Joins("JOIN atomization_chapter_units u ON u.candidate_content_item_id=c.public_id AND u.tenant_id=c.tenant_id").Where("u.tenant_id=? AND u.generation_id=? AND u.state='verified' AND c.parent_content_item_id=? AND c.metadata->>'atomization_generation_id'=?", root.TenantID, preCandidate.PublicID, root.PublicID, preCandidate.PublicID.String()).Find(&preChildren).Error; err != nil {
+		return err
+	}
+	if len(preChildren) != preCandidate.ExpectedUnits {
+		return nil
+	}
+	for _, child := range preChildren {
+		if !childReadyForActivation(child) {
+			return nil
+		}
+	}
+	var preUnresolved int64
+	if err := tx.Model(&models.MediaArtifactManifest{}).Where("tenant_id=? AND atomization_generation_id=? AND state IN ? AND deleted_at IS NULL", root.TenantID, preCandidate.PublicID, []string{"uploading", "uploaded", "uncertain"}).Count(&preUnresolved).Error; err != nil {
+		return err
+	}
+	if preUnresolved > 0 {
+		return nil
+	}
+
+	// All activation conditions hold: lock parent with FOR NO KEY UPDATE (we
+	// only mutate chaptering_status, never the PK, so child FK checks do not
+	// block), then re-verify under locks in deterministic parent -> child order.
+	if err := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).Where("tenant_id=? AND public_id=?", root.TenantID, root.PublicID).First(&root).Error; err != nil {
 		return err
 	}
 	var candidate models.AtomizationGeneration
