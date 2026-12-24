@@ -1,6 +1,12 @@
 package controllers
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
 
 // One pull matching several thin buckets must split its allowed_intake across
 // them, not count the full amount as predicted supply in every bucket.
@@ -43,5 +49,74 @@ func TestDurationBucketLabelBoundaries(t *testing.T) {
 		if got := durationBucketLabel(tc.seconds * 1000); got != tc.want {
 			t.Errorf("durationBucketLabel(%ds) = %s, want %s", tc.seconds, got, tc.want)
 		}
+	}
+}
+
+func TestComputeMediaCircAtomizationBacklogFiltersIneligibleParents(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "media_atomization_runs" WHERE tenant_id = \$1 AND status = \$2`).
+		WithArgs("default", "queued").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "media_atomization_runs" WHERE tenant_id = \$1 AND status = \$2`).
+		WithArgs("default", "running").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM INFORMATION_SCHEMA.columns`).
+		WithArgs("content_items", "storage_state").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM information_schema.tables`).
+		WithArgs("media_circulation_overrides", "BASE TABLE").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "content_items" WHERE .*status = \$5.*COALESCE\(media_url, ''\) <> ''.*retired_payload_at IS NULL.*storage_state IS NULL OR storage_state NOT IN.*transcript_id IS NULL.*NOT EXISTS \(SELECT 1 FROM media_circulation_overrides`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(4))
+
+	backlog := computeMediaCircAtomizationBacklog(db, "default")
+	if backlog.PendingRuns != 2 || backlog.RunningRuns != 1 || backlog.TranscriptWaitCount != 4 || backlog.BacklogDepth != 7 {
+		t.Fatalf("unexpected backlog counts: %+v", backlog)
+	}
+	if backlog.IntakeDampeningFactor != 1 {
+		t.Fatalf("expected dampening factor 1 for depth 7, got %v", backlog.IntakeDampeningFactor)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResolveAtomizedChapterFileSizeBytes(t *testing.T) {
+	explicit := atomizationChapterRequest{
+		FileSizeBytes: 12_345_678,
+		MediaRenditions: []map[string]interface{}{
+			{"size_bytes": float64(999)},
+		},
+	}
+	if got := resolveAtomizedChapterFileSizeBytes(explicit); got != 12_345_678 {
+		t.Fatalf("expected explicit FileSizeBytes 12345678, got %d", got)
+	}
+
+	fromRenditions := atomizationChapterRequest{
+		MediaRenditions: []map[string]interface{}{
+			{"size_bytes": float64(4_000_000)},
+			{"size_bytes": int64(1_500_000)},
+			{"size_bytes": int(250_000)},
+			{"size_bytes": float64(-10)},
+			{"size_bytes": "invalid"},
+		},
+	}
+	if got := resolveAtomizedChapterFileSizeBytes(fromRenditions); got != 5_750_000 {
+		t.Fatalf("expected rendition fallback sum 5750000, got %d", got)
+	}
+
+	empty := atomizationChapterRequest{}
+	if got := resolveAtomizedChapterFileSizeBytes(empty); got != 0 {
+		t.Fatalf("expected 0 when no byte sizes present, got %d", got)
 	}
 }

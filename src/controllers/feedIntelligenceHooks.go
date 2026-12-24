@@ -18,8 +18,9 @@ import (
 //     exploring item so low-exposure content can accumulate the impressions
 //     its value verdict needs (breaks the W1 circularity).
 //
-// Both hooks run on the RANKED path only — the chronological path is the
-// legacy fallback when ranking is disabled, and it stays untouched.
+// Both hooks run on both the ranked and chronological Pods assembly paths so
+// rank_down demotions and exploration slots are never bypassed when ranking is
+// toggled off.
 // The feed's hard constraints (270–2400s, READY-only, eligibility) are all
 // enforced upstream in podsEligibleMediaQuery; these hooks only reorder and
 // interleave already-eligible items, which is what keeps the characterization

@@ -143,8 +143,13 @@ func cloneURL(source *url.URL) *url.URL {
 }
 
 func visibleFrozenPodsPage(db *gorm.DB, tenantID string, items []PodsItem, offset, limit int) ([]PodsItem, int) {
+	page, _, nextOffset := visibleFrozenPodsPageWithModels(db, tenantID, items, offset, limit)
+	return page, nextOffset
+}
+
+func visibleFrozenPodsPageWithModels(db *gorm.DB, tenantID string, items []PodsItem, offset, limit int) ([]PodsItem, []models.ContentItem, int) {
 	if offset >= len(items) {
-		return []PodsItem{}, len(items)
+		return []PodsItem{}, nil, len(items)
 	}
 	ids := make([]uuid.UUID, 0, len(items)-offset)
 	for _, item := range items[offset:] {
@@ -159,7 +164,7 @@ func visibleFrozenPodsPage(db *gorm.DB, tenantID string, items []PodsItem, offse
 	query = feedcontract.ApplyActiveGenerationMembership(db, query, tenantID, "media", "feed_unit", "content_items.public_id")
 	_ = query.
 		Where("content_items.public_id IN ?", ids).
-		Select("content_items.public_id, content_items.source, jsonb_build_object('enclosureType', content_items.metadata->>'enclosureType') AS metadata, content_items.rendition_set_version").
+		Select("content_items.public_id, content_items.source, jsonb_build_object('enclosureType', content_items.metadata->>'enclosureType') AS metadata, content_items.rendition_set_version, content_items.duration_bucket, content_items.duration_sec, content_items.last_served_at").
 		Find(&visibleItems).Error
 	visible := make(map[uuid.UUID]models.ContentItem, len(visibleItems))
 	for _, item := range visibleItems {
@@ -167,15 +172,17 @@ func visibleFrozenPodsPage(db *gorm.DB, tenantID string, items []PodsItem, offse
 	}
 
 	page := make([]PodsItem, 0, limit)
+	served := make([]models.ContentItem, 0, limit)
 	index := offset
 	for ; index < len(items) && len(page) < limit; index += 1 {
 		if current, ok := visible[items[index].ID]; ok {
 			// Keep the frozen order/URLs while applying current source evidence
 			// to the legacy black-video presentation, including pre-fix sessions.
 			page = append(page, normalizeLegacyPodcastPresentation(items[index], current.Source, current.Metadata, current.RenditionSetVersion))
+			served = append(served, current)
 		}
 	}
-	return page, index
+	return page, served, index
 }
 
 // CreatePodsFeedSession freezes the current CMS-ranked response for the
@@ -236,8 +243,12 @@ func CreatePodsFeedSession(c *gin.Context) {
 		return
 	}
 
-	page, nextOffset := visibleFrozenPodsPage(db, tenantID, items, 0, frozenSessionLimit(c))
+	limit := frozenSessionLimit(c)
+	page, servedItems, nextOffset := visibleFrozenPodsPageWithModels(db, tenantID, items, 0, limit)
 	c.JSON(http.StatusCreated, frozenPodsSessionResponse{SessionID: session.ID.String(), ExpiresAt: session.ExpiresAt, Cursor: frozenSessionCursor(nextOffset, len(items)), Items: page, CaughtUp: len(items) == 0})
+	if !suppressFeedAccounting(c) {
+		recordPodsServe(db, tenantID, servedItems, limit, parseDurationPreference(c.Query("duration")))
+	}
 }
 
 // GetPodsFeedSessionPage serves only the persisted ordering for the session.
@@ -281,8 +292,12 @@ func GetPodsFeedSessionPage(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, utils.HTTPError{Code: http.StatusInternalServerError, Message: "Stored Pods session is invalid"})
 		return
 	}
-	page, nextOffset := visibleFrozenPodsPage(db, tenantID, items, offset, frozenSessionLimit(c))
+	limit := frozenSessionLimit(c)
+	page, servedItems, nextOffset := visibleFrozenPodsPageWithModels(db, tenantID, items, offset, limit)
 	c.JSON(http.StatusOK, frozenPodsSessionResponse{SessionID: session.ID.String(), ExpiresAt: session.ExpiresAt, Cursor: frozenSessionCursor(nextOffset, len(items)), Items: page, CaughtUp: offset >= len(items)})
+	if !suppressFeedAccounting(c) {
+		recordPodsServe(db, tenantID, servedItems, limit, parseDurationPreference(c.Query("duration")))
+	}
 }
 
 // GetPodsFeedSessionFreshness reports whether the current policy-selected

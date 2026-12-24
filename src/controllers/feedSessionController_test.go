@@ -17,9 +17,11 @@ func expectLegacyFrozenPodsSchema(mock sqlmock.Sqlmock) {
 			WithArgs("content_items", column).
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 	}
-	mock.ExpectQuery(`SELECT count\(\*\) FROM information_schema.tables`).
-		WithArgs("feed_generation_heads", "BASE TABLE").
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	for _, table := range []string{"redundancy_policies", "feed_generation_heads"} {
+		mock.ExpectQuery(`SELECT count\(\*\) FROM information_schema.tables`).
+			WithArgs(table, "BASE TABLE").
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	}
 }
 
 func TestFrozenPodsSessionCursorRoundTrip(t *testing.T) {
@@ -115,6 +117,45 @@ func TestVisibleFrozenPodsPageCorrectsLegacyAudioWithoutReplacingSnapshot(t *tes
 	}
 	if !*frozen.HasVideo {
 		t.Fatal("stored frozen snapshot changed")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVisibleFrozenPodsPageWithModelsReturnsTelemetryFields(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstID := uuid.New()
+	secondID := uuid.New()
+	expectLegacyFrozenPodsSchema(mock)
+	mock.ExpectQuery(`SELECT .*public_id.*duration_bucket.*duration_sec.*last_served_at.*FROM "content_items"`).
+		WillReturnRows(sqlmock.NewRows([]string{"public_id", "duration_bucket", "duration_sec"}).
+			AddRow(firstID, "10m", 610).
+			AddRow(secondID, "5m", 310))
+
+	page, served, nextOffset := visibleFrozenPodsPageWithModels(db, "tenant-a", []PodsItem{
+		{ID: firstID},
+		{ID: secondID},
+	}, 0, 10)
+
+	if len(page) != 2 || len(served) != 2 || nextOffset != 2 {
+		t.Fatalf("expected 2 page items and 2 served models, got page=%d served=%d offset=%d", len(page), len(served), nextOffset)
+	}
+	if served[0].PublicID != firstID || served[0].DurationBucket == nil || *served[0].DurationBucket != "10m" {
+		t.Fatalf("expected first served model to retain duration_bucket 10m, got %#v", served[0])
+	}
+	if served[1].PublicID != secondID || served[1].DurationSec == nil || *served[1].DurationSec != 310 {
+		t.Fatalf("expected second served model to retain duration_sec 310, got %#v", served[1])
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

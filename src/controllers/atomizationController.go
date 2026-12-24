@@ -726,6 +726,7 @@ type atomizationChapterRequest struct {
 	HookAuditVersion    *string                  `json:"hook_audit_version"`
 	MediaURL            *string                  `json:"media_url"`
 	ThumbnailURL        *string                  `json:"thumbnail_url"`
+	FileSizeBytes       int64                    `json:"file_size_bytes"`
 	PlaybackURL         *string                  `json:"playback_url"`
 	PlaybackType        *string                  `json:"playback_type"`
 	FallbackPlaybackURL *string                  `json:"fallback_playback_url"`
@@ -1288,6 +1289,30 @@ func loadAtomizationParent(c *gin.Context, db *gorm.DB) (*models.ContentItem, *m
 	return &item, &transcript, true
 }
 
+func resolveAtomizedChapterFileSizeBytes(ch atomizationChapterRequest) int64 {
+	if ch.FileSizeBytes > 0 {
+		return ch.FileSizeBytes
+	}
+	var total int64
+	for _, rendition := range ch.MediaRenditions {
+		switch v := rendition["size_bytes"].(type) {
+		case float64:
+			if v > 0 {
+				total += int64(v)
+			}
+		case int64:
+			if v > 0 {
+				total += v
+			}
+		case int:
+			if v > 0 {
+				total += int64(v)
+			}
+		}
+	}
+	return total
+}
+
 func upsertAtomizedChild(tx *gorm.DB, parent *models.ContentItem, parentTranscript *models.Transcript, ch atomizationChapterRequest, idx int, policy atomizationPolicy, generationKey string) (*models.ContentItem, error) {
 	if strings.TrimSpace(ch.Title) == "" || ch.EndMs <= ch.StartMs {
 		return nil, errors.New("invalid chapter")
@@ -1328,6 +1353,7 @@ func upsertAtomizedChild(tx *gorm.DB, parent *models.ContentItem, parentTranscri
 		body = strings.Join(parts, " ")
 	}
 	title := strings.TrimSpace(ch.Title)
+	fileSizeBytes := resolveAtomizedChapterFileSizeBytes(ch)
 	item := models.ContentItem{}
 	err := tx.Where("tenant_id=? AND idempotency_key = ?", parent.TenantID, idempotency).First(&item).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1339,6 +1365,7 @@ func upsertAtomizedChild(tx *gorm.DB, parent *models.ContentItem, parentTranscri
 			IdempotencyKey: &idempotency, Title: &title, BodyText: &body, Excerpt: ch.Summary,
 			Author: parent.Author, SourceName: parent.SourceName, SourceFeedURL: parent.SourceFeedURL,
 			OriginalURL: parent.OriginalURL, MediaURL: ch.MediaURL, ThumbnailURL: ch.ThumbnailURL,
+			FileSizeBytes: fileSizeBytes,
 			DurationSec: &durationSec, TopicTags: parent.TopicTags, ContentSourceID: parent.ContentSourceID,
 			Metadata:    longFormJSON(map[string]any{"atomization_generation_id": generationKey, "root_content_item_id": parent.PublicID.String()}),
 			PublishedAt: parent.PublishedAt, ParentContentItemID: &parent.PublicID,
@@ -1361,6 +1388,9 @@ func upsertAtomizedChild(tx *gorm.DB, parent *models.ContentItem, parentTranscri
 		item.Excerpt = ch.Summary
 		item.MediaURL = ch.MediaURL
 		item.ThumbnailURL = ch.ThumbnailURL
+		if fileSizeBytes > 0 {
+			item.FileSizeBytes = fileSizeBytes
+		}
 		item.DurationSec = &durationSec
 		item.ChapterIndex = &idx
 		item.ChapterStartMs = &ch.StartMs

@@ -47,14 +47,30 @@ func computeAtomizationRecommendations(db *gorm.DB, tenantID string, overrides m
 	return recs
 }
 
-func computeAtomizeNowRecommendations(db *gorm.DB, tenantID string, overrides mediaCircOverrideIndex) []circulationRecInput {
-	var parents []models.ContentItem
-	db.Where("tenant_id = ?", tenantID).
+func atomizationEligibleParentBaseQuery(db *gorm.DB, tenantID string) *gorm.DB {
+	q := db.Model(&models.ContentItem{}).
+		Where("tenant_id = ?", tenantID).
 		Where("type IN ?", []models.ContentType{models.ContentTypeVideo, models.ContentTypePodcast}).
 		Where("parent_content_item_id IS NULL").
 		Where("duration_sec > ?", atomizationMinParentDurationSec).
-		Where("transcript_id IS NOT NULL").
+		Where("status = ?", models.ContentStatusReady).
 		Where("COALESCE(media_url, '') <> ''").
+		Where("retired_payload_at IS NULL")
+	if supportsStorageStateSchema(db) {
+		q = q.Where("(storage_state IS NULL OR storage_state NOT IN ?)", []string{
+			models.StorageStateMissing,
+			models.StorageStateRecoverableDeleted,
+			models.StorageStateRecoveryPending,
+			models.StorageStateUnrecoverable,
+		})
+	}
+	return q
+}
+
+func computeAtomizeNowRecommendations(db *gorm.DB, tenantID string, overrides mediaCircOverrideIndex) []circulationRecInput {
+	var parents []models.ContentItem
+	atomizationEligibleParentBaseQuery(db, tenantID).
+		Where("transcript_id IS NOT NULL").
 		Where("NOT EXISTS (SELECT 1 FROM media_atomization_runs r WHERE r.tenant_id = content_items.tenant_id AND r.parent_content_item_id = content_items.public_id AND r.status IN ('queued','running','completed','needs_review'))").
 		Order("created_at ASC").
 		Limit(mediaCircAtomizationRecCap).
@@ -113,10 +129,7 @@ func computeAtomizeNowRecommendations(db *gorm.DB, tenantID string, overrides me
 
 func computeBlockedTranscriptRecommendations(db *gorm.DB, tenantID string, overrides mediaCircOverrideIndex) []circulationRecInput {
 	var parents []models.ContentItem
-	db.Where("tenant_id = ?", tenantID).
-		Where("type IN ?", []models.ContentType{models.ContentTypeVideo, models.ContentTypePodcast}).
-		Where("parent_content_item_id IS NULL").
-		Where("duration_sec > ?", atomizationMinParentDurationSec).
+	atomizationEligibleParentBaseQuery(db, tenantID).
 		Where("transcript_id IS NULL").
 		Order("created_at ASC").
 		Limit(mediaCircAtomizationRecCap).
@@ -243,13 +256,17 @@ func computeMediaCircAtomizationBacklog(db *gorm.DB, tenantID string) mediaCircA
 	var pending, running, wait int64
 	db.Model(&models.MediaAtomizationRun{}).Where("tenant_id = ? AND status = ?", tenantID, "queued").Count(&pending)
 	db.Model(&models.MediaAtomizationRun{}).Where("tenant_id = ? AND status = ?", tenantID, "running").Count(&running)
-	db.Model(&models.ContentItem{}).
-		Where("tenant_id = ?", tenantID).
-		Where("type IN ?", []models.ContentType{models.ContentTypeVideo, models.ContentTypePodcast}).
-		Where("parent_content_item_id IS NULL").
-		Where("duration_sec > ?", atomizationMinParentDurationSec).
-		Where("transcript_id IS NULL").
-		Count(&wait)
+	waitQuery := atomizationEligibleParentBaseQuery(db, tenantID).
+		Where("transcript_id IS NULL")
+	if db.Migrator().HasTable(&models.MediaCirculationOverride{}) {
+		waitQuery = waitQuery.Where(
+			"NOT EXISTS (SELECT 1 FROM media_circulation_overrides o WHERE o.tenant_id = content_items.tenant_id AND o.subject_id = content_items.public_id AND o.subject_kind IN ('item', 'family') AND o.override_type IN (?, ?) AND (o.expires_at IS NULL OR o.expires_at > ?))",
+			models.MediaCirculationOverrideNoAtomize,
+			models.MediaCirculationOverrideEditorialHold,
+			time.Now().UTC(),
+		)
+	}
+	waitQuery.Count(&wait)
 	resp := mediaCircAtomizationBacklog{
 		PendingRuns:         pending,
 		RunningRuns:         running,

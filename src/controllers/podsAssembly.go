@@ -301,6 +301,7 @@ func assemblePods(db *gorm.DB, req podsAssemblyRequest) (podsAssemblyResult, err
 			result.Final[index] = ScoredItem{Item: candidate, FinalScore: float64(len(candidates) - index)}
 		}
 		result.Final, result.PreferenceEligible = applyPreferenceFeedHook(db, req.TenantID, req.UserID, result.Final)
+		result.Final = applyIntelligenceFeedHooks(db, req.TenantID, result.Final)
 	}
 	result.Final = spaceScoredSiblingChapters(result.Final)
 	result.Raw = append([]ScoredItem(nil), result.Final...)
