@@ -416,7 +416,10 @@ func InternalUpsertCandidates(c *gin.Context) {
 		}).Create(&edges).Error
 	}
 
-	promoted := promoteCandidatesForAllProfiles(db, tenantID)
+	promoted := 0
+	if len(rows) > 0 {
+		promoted = promoteCandidatesForAllProfiles(db, tenantID)
+	}
 	c.JSON(http.StatusOK, gin.H{"candidates": len(rows), "edges": len(edges), "promoted": promoted})
 }
 

@@ -451,8 +451,12 @@ func ListSourceSuggestions(c *gin.Context) {
 	query.Count(&total)
 
 	limit, page := paginationParams(c, 50, 200)
+	orderBy := "relevance_score DESC NULLS LAST, confidence DESC, created_at DESC"
+	if strings.EqualFold(strings.TrimSpace(c.Query("sort")), "newest") {
+		orderBy = "updated_at DESC, created_at DESC"
+	}
 	var suggestions []models.SourceSuggestion
-	if err := query.Order("relevance_score DESC NULLS LAST, confidence DESC, created_at DESC").
+	if err := query.Order(orderBy).
 		Limit(limit).Offset((page - 1) * limit).Find(&suggestions).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, authErrorResponse{Message: "Failed to fetch suggestions", Code: "FETCH_FAILED"})
 		return
@@ -1059,7 +1063,7 @@ func ImportYouTube(c *gin.Context) {
 		"tenantId":  principal.TenantID,
 		"keywords":  keywords,
 	}
-	body, status, err := proxyAggregationRequest(aggregationBaseURL, "/admin/discovery/import-youtube", c.GetHeader("Authorization"), payload)
+	body, status, err := proxyAggregationRequestWithTimeout(aggregationBaseURL, "/admin/discovery/import-youtube", c.GetHeader("Authorization"), payload, 120*time.Second)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, authErrorResponse{Message: "Aggregation request failed: " + err.Error(), Code: "AGGREGATION_FAILED"})
 		return
@@ -1127,7 +1131,7 @@ func ImportYouTubeLinks(c *gin.Context) {
 		"tenantId":  principal.TenantID,
 		"keywords":  keywords,
 	}
-	body, status, err := proxyAggregationRequest(aggregationBaseURL, "/admin/discovery/import-youtube-links", c.GetHeader("Authorization"), payload)
+	body, status, err := proxyAggregationRequestWithTimeout(aggregationBaseURL, "/admin/discovery/import-youtube-links", c.GetHeader("Authorization"), payload, 120*time.Second)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, authErrorResponse{Message: "Aggregation request failed: " + err.Error(), Code: "AGGREGATION_FAILED"})
 		return
@@ -1261,7 +1265,7 @@ func RunShortFormDiscovery(c *gin.Context) {
 		"tenantId":     principal.TenantID,
 		"existingKeys": existingKeys,
 	}
-	body, status, err := proxyAggregationRequest(aggregationBaseURL, "/admin/discovery/short-form/run", c.GetHeader("Authorization"), payload)
+	body, status, err := proxyAggregationRequestWithTimeout(aggregationBaseURL, "/admin/discovery/short-form/run", c.GetHeader("Authorization"), payload, 120*time.Second)
 	if err != nil {
 		writeDiscoveryAudit(db, principal, "discovery.short_form_radar", strings.Join(topics, ","), "failure", err.Error())
 		c.JSON(http.StatusBadGateway, authErrorResponse{Message: "Aggregation request failed: " + err.Error(), Code: "AGGREGATION_FAILED"})
@@ -1272,6 +1276,207 @@ func RunShortFormDiscovery(c *gin.Context) {
 		audit = "failure"
 	}
 	writeDiscoveryAudit(db, principal, "discovery.short_form_radar", strings.Join(topics, ","), audit, "")
+	c.Data(status, "application/json", body)
+}
+
+// ImportShortFormCreators handles POST /admin/discovery/short-form/import —
+// imports TikTok & Instagram creators from pasted links/@handles or pre-extracted
+// browser/API JSON payloads via Aggregation, auditing each creator and queuing
+// them in SourceSuggestions for review. No user credentials are stored.
+func ImportShortFormCreators(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	db := c.MustGet("db").(*gorm.DB)
+
+	var req struct {
+		Inputs   []string        `json:"inputs"`
+		Creators json.RawMessage `json:"creators"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "Invalid request body", Code: "INVALID_BODY"})
+		return
+	}
+
+	cleanedInputs := make([]string, 0, len(req.Inputs))
+	for _, s := range req.Inputs {
+		if t := strings.TrimSpace(s); t != "" {
+			cleanedInputs = append(cleanedInputs, t)
+		}
+	}
+	hasCreators := len(strings.TrimSpace(string(req.Creators))) > 2 // not empty / "[]"
+	if len(cleanedInputs) == 0 && !hasCreators {
+		c.JSON(http.StatusBadRequest, authErrorResponse{Message: "inputs or creators is required", Code: "MISSING_INPUTS"})
+		return
+	}
+
+	aggregationBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AGGREGATION_BASE_URL")), "/")
+	if aggregationBaseURL == "" {
+		c.JSON(http.StatusServiceUnavailable, authErrorResponse{Message: "Aggregation service URL is not configured", Code: "AGGREGATION_NOT_CONFIGURED"})
+		return
+	}
+
+	// Collect existing short-form source feed URLs and rejected/approved suggestion
+	// canonical keys so Aggregation skips already-followed or dismissed creators.
+	existingKeys := make([]string, 0, 32)
+	var existingSources []models.ContentSource
+	db.Where("tenant_id = ? AND type IN ?", principal.TenantID, []string{"TIKTOK", "INSTAGRAM"}).Find(&existingSources)
+	for _, src := range existingSources {
+		if src.FeedURL != nil && strings.TrimSpace(*src.FeedURL) != "" {
+			existingKeys = append(existingKeys, strings.TrimSpace(*src.FeedURL))
+		}
+		if strings.TrimSpace(src.Name) != "" {
+			existingKeys = append(existingKeys, strings.TrimSpace(src.Name))
+		}
+	}
+	var knownSuggestions []string
+	db.Model(&models.SourceSuggestion{}).
+		Where("tenant_id = ? AND type IN ? AND status IN ?", principal.TenantID, []string{"TIKTOK", "INSTAGRAM"}, []string{models.SuggestionStatusRejected, models.SuggestionStatusApproved}).
+		Pluck("canonical_key", &knownSuggestions)
+	existingKeys = append(existingKeys, knownSuggestions...)
+
+	payload := map[string]interface{}{
+		"inputs":       cleanedInputs,
+		"tenantId":     principal.TenantID,
+		"existingKeys": existingKeys,
+	}
+	if hasCreators {
+		payload["creators"] = req.Creators
+	}
+
+	body, status, err := proxyAggregationRequestWithTimeout(aggregationBaseURL, "/admin/discovery/short-form/import", c.GetHeader("Authorization"), payload, 120*time.Second)
+	if err != nil {
+		writeDiscoveryAudit(db, principal, "discovery.short_form_import", "", "failure", err.Error())
+		c.JSON(http.StatusBadGateway, authErrorResponse{Message: "Aggregation request failed: " + err.Error(), Code: "AGGREGATION_FAILED"})
+		return
+	}
+	audit := "success"
+	if status >= http.StatusBadRequest {
+		audit = "failure"
+	}
+	writeDiscoveryAudit(db, principal, "discovery.short_form_import", "", audit, "")
+	c.Data(status, "application/json", body)
+}
+
+// ExpandShortFormGraph handles POST /admin/discovery/short-form/expand-graph —
+// ingests chosen (or all approved) TikTok & Instagram creators as seeds into
+// Wahb's Short-Form Creator Relation Graph (mentions, duets/stitches, niche
+// hashtag peers + Personalized PageRank), persists directed edges into
+// source_edges, and queues top related creators in Creator Radar.
+func ExpandShortFormGraph(c *gin.Context) {
+	principal, ok := requireAdminPrincipal(c)
+	if !ok {
+		return
+	}
+	db := c.MustGet("db").(*gorm.DB)
+
+	type graphSeed struct {
+		Platform       string   `json:"platform"`
+		Handle         string   `json:"handle"`
+		DisplayName    string   `json:"displayName,omitempty"`
+		SampleCaptions []string `json:"sampleCaptions,omitempty"`
+	}
+	type suggestedEdge struct {
+		FromPlatform string `json:"fromPlatform"`
+		FromHandle   string `json:"fromHandle"`
+		ToPlatform   string `json:"toPlatform"`
+		ToHandle     string `json:"toHandle"`
+		DisplayName  string `json:"displayName,omitempty"`
+		AvatarUrl    string `json:"avatarUrl,omitempty"`
+		Followers    *int   `json:"followers,omitempty"`
+	}
+	var req struct {
+		Seeds          []graphSeed     `json:"seeds"`
+		SuggestedEdges []suggestedEdge `json:"suggestedEdges"`
+		MaxCandidates  int             `json:"maxCandidates"`
+		MaxAudits      int             `json:"maxAudits"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	// Load existing short-form sources (both for deduping & as fallback seeds if none passed)
+	var existingSources []models.ContentSource
+	db.Where("tenant_id = ? AND type IN ?", principal.TenantID, []string{"TIKTOK", "INSTAGRAM"}).Find(&existingSources)
+
+	seeds := req.Seeds
+	if len(seeds) == 0 && len(req.SuggestedEdges) == 0 {
+		for _, src := range existingSources {
+			handle := strings.TrimSpace(src.Name)
+			if src.FeedURL != nil && strings.TrimSpace(*src.FeedURL) != "" {
+				u := strings.TrimSpace(*src.FeedURL)
+				if idx := strings.Index(u, "tiktok.com/@"); idx >= 0 {
+					handle = u[idx+len("tiktok.com/@"):]
+				} else if idx := strings.Index(u, "instagram.com/"); idx >= 0 {
+					handle = u[idx+len("instagram.com/"):]
+				}
+			}
+			handle = strings.TrimPrefix(strings.Split(strings.Split(handle, "/")[0], "?")[0], "@")
+			if handle == "" {
+				continue
+			}
+			seeds = append(seeds, graphSeed{
+				Platform:    string(src.Type),
+				Handle:      handle,
+				DisplayName: src.Name,
+			})
+			if len(seeds) >= 10 {
+				break
+			}
+		}
+	}
+	if len(seeds) == 0 && len(req.SuggestedEdges) == 0 {
+		c.JSON(http.StatusBadRequest, authErrorResponse{
+			Message: "Select at least one TikTok or Instagram creator (or approve one first) to expand the relation graph.",
+			Code:    "SEEDS_REQUIRED",
+		})
+		return
+	}
+
+	aggregationBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AGGREGATION_BASE_URL")), "/")
+	if aggregationBaseURL == "" {
+		c.JSON(http.StatusServiceUnavailable, authErrorResponse{Message: "Aggregation service URL is not configured", Code: "AGGREGATION_NOT_CONFIGURED"})
+		return
+	}
+
+	existingKeys := make([]string, 0, 32)
+	for _, src := range existingSources {
+		if src.FeedURL != nil && strings.TrimSpace(*src.FeedURL) != "" {
+			existingKeys = append(existingKeys, strings.TrimSpace(*src.FeedURL))
+		}
+		if strings.TrimSpace(src.Name) != "" {
+			existingKeys = append(existingKeys, strings.TrimSpace(src.Name))
+		}
+	}
+	var knownSuggestions []string
+	db.Model(&models.SourceSuggestion{}).
+		Where("tenant_id = ? AND type IN ? AND status IN ?", principal.TenantID, []string{"TIKTOK", "INSTAGRAM"}, []string{models.SuggestionStatusRejected, models.SuggestionStatusApproved}).
+		Pluck("canonical_key", &knownSuggestions)
+	existingKeys = append(existingKeys, knownSuggestions...)
+
+	payload := map[string]interface{}{
+		"seeds":          seeds,
+		"suggestedEdges": req.SuggestedEdges,
+		"tenantId":       principal.TenantID,
+		"existingKeys":   existingKeys,
+	}
+	if req.MaxCandidates > 0 {
+		payload["maxCandidates"] = req.MaxCandidates
+	}
+	if req.MaxAudits > 0 {
+		payload["maxAudits"] = req.MaxAudits
+	}
+
+	body, status, err := proxyAggregationRequestWithTimeout(aggregationBaseURL, "/admin/discovery/short-form/expand-graph", c.GetHeader("Authorization"), payload, 120*time.Second)
+	if err != nil {
+		writeDiscoveryAudit(db, principal, "discovery.short_form_graph", "", "failure", err.Error())
+		c.JSON(http.StatusBadGateway, authErrorResponse{Message: "Aggregation request failed: " + err.Error(), Code: "AGGREGATION_FAILED"})
+		return
+	}
+	audit := "success"
+	if status >= http.StatusBadRequest {
+		audit = "failure"
+	}
+	writeDiscoveryAudit(db, principal, "discovery.short_form_graph", "", audit, "")
 	c.Data(status, "application/json", body)
 }
 

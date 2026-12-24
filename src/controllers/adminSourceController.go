@@ -1805,6 +1805,22 @@ func proxyAggregationRequest(
 	authorizationHeader string,
 	payload interface{},
 ) ([]byte, int, error) {
+	return proxyAggregationRequestWithTimeout(
+		aggregationBaseURL,
+		path,
+		authorizationHeader,
+		payload,
+		35*time.Second,
+	)
+}
+
+func proxyAggregationRequestWithTimeout(
+	aggregationBaseURL string,
+	path string,
+	authorizationHeader string,
+	payload interface{},
+	timeout time.Duration,
+) ([]byte, int, error) {
 	requestBody, err := json.Marshal(payload)
 	if err != nil {
 		return nil, 0, err
@@ -1820,7 +1836,10 @@ func proxyAggregationRequest(
 		req.Header.Set("Authorization", authorizationHeader)
 	}
 
-	client := &http.Client{Timeout: 35 * time.Second}
+	if timeout <= 0 {
+		timeout = 35 * time.Second
+	}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
